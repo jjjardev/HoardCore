@@ -1,7 +1,5 @@
 """Tests for the agent-facing output-contract parser."""
 
-from pathlib import Path
-
 import hoardcore as hc
 
 
@@ -32,9 +30,3 @@ def test_unknown_fields_are_ignored():
     assert brief == {"ARTIFACT": "method"}
     assert hc.output_brief_missing(brief) == ["AUDIENCE", "DECISION"]
 
-
-def test_skill_documents_output_contract(tmp_path):
-    text = (Path(__file__).resolve().parents[1] / "skill.md").read_text(encoding="utf-8")
-    assert "Output contract" in text
-    assert "parse_output_brief" in text
-    assert "forced-choice" in text

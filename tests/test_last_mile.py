@@ -9,7 +9,7 @@
 import asyncio
 
 import hoardcore as hc
-from tests.conftest import TempConfig
+from tests.conftest import FakeResp, TempConfig
 
 # --------------------------------------------------------------------------
 # 1. Sitemap URL canonicalization
@@ -166,21 +166,6 @@ class _RecordingSolverSession:
         return _S()
 
 
-class _SitemapResp:
-    def __init__(self, status, body):
-        self.status = status
-        self._body = body
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *exc):
-        return False
-
-    async def text(self):
-        return self._body
-
-
 def _sitemap_session(bodies):
     class _S:
         def __init__(self, *a, **k):
@@ -194,7 +179,7 @@ def _sitemap_session(bodies):
 
         def get(self, url, timeout=None, **kwargs):
             body = bodies.get(url)
-            return _SitemapResp(200, body) if body is not None else _SitemapResp(404, "")
+            return FakeResp(200, body) if body is not None else FakeResp(404, "")
     return _S
 
 
@@ -344,8 +329,8 @@ def test_solver_urls_appends_to_the_primary_never_replaces_it(tmp_path):
     existing single-endpoint config cannot be silently orphaned."""
     f = _solver_fetcher(tmp_path)
     assert f._solver_urls == ["http://localhost:8191/v1"]
-    f2 = _solver_fetcher(tmp_path, **{"solver.urls": " a:1/v1 , b:2/v1 c:3/v1 "})
-    assert f2._solver_urls == ["http://localhost:8191/v1", "a:1/v1", "b:2/v1", "c:3/v1"]
+    f2 = _solver_fetcher(tmp_path, **{"solver.urls": " https://a.test:1/v1 , https://b.test:2/v1 https://c.test:3/v1 "})
+    assert f2._solver_urls == ["http://localhost:8191/v1", "https://a.test:1/v1", "https://b.test:2/v1", "https://c.test:3/v1"]
     # A duplicate of the primary is not listed twice.
     f3 = _solver_fetcher(tmp_path, **{"solver.urls": "http://localhost:8191/v1"})
     assert f3._solver_urls == ["http://localhost:8191/v1"]

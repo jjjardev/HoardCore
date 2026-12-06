@@ -3,6 +3,63 @@
 All notable changes to this project are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## HoardCore v0.18.0
+
+Fix round from the 2026-12-06 TAM-style audit (full findings in
+`artifacts/2026-12-06/hoardcore-tam-audit.md`). Versions 0.17.2–0.17.9 were
+per-commit bumps that were never tagged; tagged releases resume here, and
+`tools/check_version.py` now also gates the CHANGELOG top heading against
+the shipped version.
+
+### Fixed
+- **Exit codes tell the truth.** Single-URL scrape and zero-content crawl
+  failures now publish an ingest report and exit 1 (they exited 0 with
+  "✅ Done"); mixed batches exit 0 when at least one source was ingested or
+  served from cache (the documented contract); SSRF/preflight refusals
+  inside a batch exit 2; auditing an artifact with zero `[V]` claims exits 2
+  instead of a vacuous pass. The `[ingest n/N]` retry counter no longer
+  overflows past the total.
+- **SSRF validation on every leg.** robots.txt/sitemap fetches and the
+  curl_cffi leg now follow redirects manually, validating each hop before
+  fetching it (previously a public → internal 302 leaked the internal
+  body); auth cookies are scoped to the original host across redirects.
+  The solver leg's residual risk (browser-internal hops cannot be
+  pre-validated; only the final URL is checked) is documented in skill.md.
+- **Read-only actions no longer mutate.** search/verify/audit/lint/stats/
+  check/export skip vault backfills and artifact day-folder reorganization
+  on open; companion vaults are never written (prune now applies to the
+  primary vault only).
+- **`--json` works everywhere**: lint/check/research/prune/local gained
+  JSON output instead of silently ignoring the flag; solve/research
+  progress moves to stderr under `--json`; `--log-level error` also quiets
+  the banner preamble; help text lists the real support matrix.
+- **Sparse demotion resets `dim`** to the configured sparse dimension, so
+  sparse blobs can no longer masquerade as dense vectors by length and be
+  served to dense queries after recovery.
+- **Domain filter applies to the hybrid OR fallback** (off-domain hits
+  leaked into domain-scoped recall); search hits carry `and_hit` (a real
+  ALL-term match) and the research/solve answer-first gates require it
+  alongside set-relative confidence, so a coincidental token overlap can
+  no longer silently skip live DISCOVER.
+- **`backfill_chunk_urls` completion stamp** (`vault_meta`): vaults with
+  duplicate chunks no longer rescan the whole FTS table on every open.
+- **Body-size caps** (`network.max_body_bytes`, default 20 MB) across the
+  fetch legs, solver responses, local reads, and EPUB members; sitemap
+  expansion budgets are enforced during recursion (not after it), and
+  server-controlled sitemap XML is parsed with a hardened lxml parser
+  (no entity resolution, no network).
+
+### Added
+- `tests/test_fix_round.py` plus CLI exit-code/JSON tests pinning the
+  above. `make check` now matches CI (version gate + bench perf ceiling
+  included). `.github/workflows/release.yml` builds the distribution and
+  `SHA256SUMS` on `v*` tags.
+
+### Removed
+- Dead code: `CHUNK_BATCH_SIZE`, `NP_AVAILABLE`, the orphaned
+  `tools/bench_hoardcore_full.py` (342 lines, zero references), phantom
+  test-config keys, and a duplicate trivial test.
+
 ## HoardCore v0.17.1
 
 ### Fixed
@@ -180,8 +237,6 @@ canonicalization, chrome demotion) are not repeated. Regression tests live in
   silently rejoined, `[V#N]` being audited wherever it appears, the Source
   Links heading rule, `solver.urls` appending to `url`, sitemap-index recursion,
   and content-hash skips on local re-ingest. Validated by deliberate breakage.
-
-## HoardCore v0.16.8
 
 ### Fixed
 - **`skill.md` no longer documents behaviour that v0.16.5/0.16.6 invalidated.**

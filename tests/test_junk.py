@@ -4,8 +4,8 @@ import hoardcore as hc
 
 
 def test_junk_empty():
-    assert hc.HoardCore._detect_junk("", None, False, 1.0) == "empty_extraction"
-    assert hc.HoardCore._detect_junk("[No extractable content found]", None, {}, 1.0) == "empty_extraction"
+    assert hc.HoardCore._detect_junk("", 1.0) == "empty_extraction"
+    assert hc.HoardCore._detect_junk("[No extractable content found]", 1.0) == "empty_extraction"
 
 
 def test_junk_boilerplate_block_pages():
@@ -14,7 +14,7 @@ def test_junk_boilerplate_block_pages():
         "Access denied. Please do not have permission to view this page.",
         "The page you are looking for was not found. 404",
     ]:
-        assert hc.HoardCore._detect_junk(text, None, {}, 0.0) is not None
+        assert hc.HoardCore._detect_junk(text, 0.0) is not None
 
 
 def test_not_junk_real_content():
@@ -22,13 +22,13 @@ def test_not_junk_real_content():
             "sugar milling, renewable energy, tourism and agriculture. "
             "Official data from the PSA shows significant growth across "
             "multiple sectors this year.")
-    assert not hc.HoardCore._detect_junk(text, None, {}, 0.9)
+    assert not hc.HoardCore._detect_junk(text, 0.9)
 
 
 def test_junk_very_short_low_quality():
-    assert hc.HoardCore._detect_junk("tiny", None, {}, 0.0) == "near_empty_extraction"
+    assert hc.HoardCore._detect_junk("tiny", 0.0) == "near_empty_extraction"
     # A short-but-real snippet above the quality bar is not junk.
-    assert not hc.HoardCore._detect_junk("Solar farm expansion planned.", None, {}, 0.9)
+    assert not hc.HoardCore._detect_junk("Solar farm expansion planned.", 0.9)
 
 
 def test_junk_login_consent_shells():
@@ -47,7 +47,7 @@ def test_junk_login_consent_shells():
 
     for shell, score in ((linkedin, 0.001), (facebook, 0.006),
                          (instagram, 0.004), (familysearch, 0.01)):
-        assert hc.HoardCore._detect_junk(shell, None, {}, score) is not None, shell
+        assert hc.HoardCore._detect_junk(shell, score) is not None, shell
 
 
 def test_not_junk_low_quality_flat_list_with_prose():
@@ -57,14 +57,14 @@ def test_not_junk_low_quality_flat_list_with_prose():
     text = "\n".join([f"Member {i}" for i in range(60)] + [
         "Member profile for Jose Rizal from Silay City, Negros Occidental, "
         "a prominent Filipino figure whose family records are being traced."])
-    assert not hc.HoardCore._detect_junk(text, None, {}, 0.05)
+    assert not hc.HoardCore._detect_junk(text, 0.05)
 
 
 def test_junk_low_quality_flat_language_picker():
     """A pure list with zero prose (the signature of an out-of-session
     language picker) is refused once it clears the short-boilerplate bar."""
     text = "\n".join([f"Lang{i}" for i in range(40)])
-    reason = hc.HoardCore._detect_junk(text, None, {}, 0.05)
+    reason = hc.HoardCore._detect_junk(text, 0.05)
     assert reason is not None
     assert "flat_list" in reason
 
@@ -77,7 +77,7 @@ def test_not_junk_findagrave_citation():
             "(14 Dec 1939-9 Mar 2013), Find a Grave Memorial ID 176603528, citing "
             "Silay City Cemeterio Municipal, Silay, Negros Occidental Province, "
             "Western Visayas, Philippines; Maintained by David Hopper.")
-    assert not hc.HoardCore._detect_junk(text, None, {}, 0.5)
+    assert not hc.HoardCore._detect_junk(text, 0.5)
 
 
 def test_junk_transport_error_pages():
@@ -96,7 +96,7 @@ def test_junk_transport_error_pages():
     gateway = "Gateway time-out — the server did not respond in time."
     rate_limited = "Too many requests. Please slow down and try again later."
     for text in (trabajo_429, careerjet_timeout, gateway, rate_limited):
-        reason = hc.HoardCore._detect_junk(text, None, {}, 1.0)
+        reason = hc.HoardCore._detect_junk(text, 1.0)
         assert reason == "transport_error", f"{reason!r} for {text[:60]!r}"
 
 
@@ -111,4 +111,4 @@ def test_not_junk_long_article_quoting_error_strings():
         "years of crawl telemetry and includes mitigation guidance. " * 6
     )
     assert len(article) > 1200
-    assert not hc.HoardCore._detect_junk(article, None, {}, 0.9)
+    assert not hc.HoardCore._detect_junk(article, 0.9)

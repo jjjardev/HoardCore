@@ -3,22 +3,7 @@
 import asyncio
 
 import hoardcore as hc
-from tests.conftest import TempConfig
-
-
-class _FakeResp:
-    def __init__(self, status, body):
-        self.status = status
-        self._body = body
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *exc):
-        return False
-
-    async def text(self):
-        return self._body
+from tests.conftest import FakeResp, TempConfig
 
 
 class _FakeSession:
@@ -72,7 +57,7 @@ def test_parse_sitemap_empty_for_non_200(monkeypatch):
     import hoardcore
 
     def fake_session(*args, **kwargs):
-        return _FakeSession(_FakeResp(404, ""))
+        return _FakeSession(FakeResp(404, ""))
 
     monkeypatch.setattr(hoardcore.aiohttp, "ClientSession", fake_session)
     planner = hc.CrawlerPlanner(TempConfig("/tmp/hc-crawler-404"))
@@ -92,7 +77,7 @@ def test_parse_sitemap_extracts_and_dedupes(monkeypatch):
     """
 
     def fake_session(*args, **kwargs):
-        return _FakeSession(_FakeResp(200, xml))
+        return _FakeSession(FakeResp(200, xml))
 
     monkeypatch.setattr(hoardcore.aiohttp, "ClientSession", fake_session)
     planner = hc.CrawlerPlanner(TempConfig("/tmp/parse-dedupe"))
@@ -148,7 +133,7 @@ def test_get_robots_urls_parses_sitemap_directives(monkeypatch):
     robots = "User-agent: *\nDisallow:\nSitemap: https://a.test/bigmap.xml\n"
 
     def fake_session(*args, **kwargs):
-        return _FakeSession(_FakeResp(200, robots))
+        return _FakeSession(FakeResp(200, robots))
 
     import hoardcore
 
@@ -162,7 +147,7 @@ def test_get_robots_urls_falls_back_to_default_only_on_failure(monkeypatch):
     import hoardcore
 
     def fake_session(*args, **kwargs):
-        return _FakeSession(_FakeResp(404, ""))
+        return _FakeSession(FakeResp(404, ""))
 
     monkeypatch.setattr(hoardcore.aiohttp, "ClientSession", fake_session)
     planner = hc.CrawlerPlanner(TempConfig("/tmp/robots404", {"crawler.respect_robots": True}))

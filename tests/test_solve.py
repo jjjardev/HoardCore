@@ -343,7 +343,13 @@ def test_relevance_filter_drops_offtopic_front_vocabulary(tmp_path, monkeypatch)
     assert off not in kept
     assert stats == {"raw": 2, "kept": 1, "dropped": 1,
                      "fallback": False, "open": False,
-                     "entities_required": False}
+                     "entities_required": False,
+                     "drop_reasons": {"no_topic_anchor": 1},
+                     "dropped_chunks": [{"source_url": "?",
+                                         "reasons": ["no_topic_anchor"],
+                                         "anchor_hits": 0, "entity_hits": 0,
+                                         "overlap": 3}],
+                     "fallback_candidates": 0, "fallback_best_score": None}
 
 
 def test_relevance_fallback_keeps_best_weak_match(tmp_path, monkeypatch):

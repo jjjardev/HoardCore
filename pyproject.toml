@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hoardcore"
-version = "0.17.9"
-description = "Adaptive research engine for AI agents (single-file Python module + SQLite vault + CLI): self-tuning DISCOVER→INGEST→RECALL→EMIT, swappable tool surface, hybrid retrieval, machine-verifiable provenance."
+version = "0.18.0"
+description = "Research toolkit for AI agents (single-file Python module + SQLite vault + CLI): DISCOVER->INGEST->RECALL->EMIT grounding with hybrid retrieval, resilient fetching, and machine-verifiable provenance."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
@@ -42,8 +42,22 @@ test = ["pytest>=8", "pytest-cov>=5", "bandit>=1.7", "pyright>=1.1", "ruff>=0.5"
 [project.scripts]
 hoardcore = "hoardcore:cli_entry"
 
+[project.urls]
+Homepage = "https://github.com/jjjarder/HoardCore"
+Repository = "https://github.com/jjjarder/HoardCore"
+Issues = "https://github.com/jjjarder/HoardCore/issues"
+
 [tool.setuptools]
 py-modules = ["hoardcore"]
+
+# The agent operating manual ships WITH the package: for an agent-driven
+# tool the manual is part of the product, and pip installs used to receive
+# the engine without any instructions. It installs to
+# <prefix>/share/hoardcore/skill.md (setuptools' pyproject schema has no
+# force-include); `hoardcore --print-skill` reads it from there or from
+# the source tree.
+[tool.setuptools.data-files]
+"share/hoardcore" = ["skill.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

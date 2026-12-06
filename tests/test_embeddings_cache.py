@@ -149,6 +149,12 @@ def test_online_model_failure_still_falls_back_to_sparse(tmp_path, monkeypatch):
 
     eng = _engine(mode="dense", cache_dir=str(tmp_path / "m"))
     assert eng.mode == "sparse"
+    # Demotion must reset dim to the configured sparse dim (32 here): keeping
+    # the assumed dense dim wrote sparse blobs indistinguishable by length
+    # from dense ones, so stale sparse vectors could be served to dense
+    # queries after recovery.
+    assert eng.dim == 32
+    assert len(eng._hash_vector("hello world")) == 32 * 4
 
 
 def test_cache_dir_is_not_part_of_the_vector_fingerprint(tmp_path):

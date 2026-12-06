@@ -1,0 +1,74 @@
+name: release
+
+# Tagged releases: pushing a v* tag verifies the shipped version (code +
+# pyproject + badge + CHANGELOG top heading must equal the tag), builds
+# the sdist/wheel, and publishes them with SHA256SUMS. Re-running for an
+# existing release refreshes the assets instead of failing (idempotent
+# upload), so a half-published release can be healed by re-running.
+# workflow_dispatch is the dry-run rehearsal: full test + build +
+# checksums run, the publish step is skipped off-tag.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install . ruff pytest pytest-cov bandit pyright
+      - name: Version sync check
+        run: python tools/check_version.py
+      - name: Lint
+        run: ruff check hoardcore.py tests/
+      - name: Security audit (bandit)
+        run: bandit -q hoardcore.py
+      - name: Type check (pyright)
+        run: pyright hoardcore.py --pythonpath $(which python)
+      - name: Test
+        run: python -m pytest tests/ -q --cov=hoardcore --cov-fail-under=70
+
+  release:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Version gate (tag == shipped version == changelog top)
+        run: python tools/check_version.py
+      - name: Build sdist + wheel
+        run: |
+          python -m pip install --upgrade build
+          python -m build
+      - name: Checksums
+        run: |
+          cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - name: Publish GitHub release (idempotent, tags only)
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --title "$TAG" --generate-notes
+          fi

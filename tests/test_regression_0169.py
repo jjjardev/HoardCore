@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 
 import hoardcore as hc
-from tests.conftest import TempConfig
+from tests.conftest import FakeResp, TempConfig
 
 REPO = Path(__file__).resolve().parent.parent
 MODULE = REPO / "hoardcore.py"
@@ -245,19 +245,6 @@ def test_shared_session_reused_within_loop_and_swapped_across(monkeypatch):
     force_close=True. A shared session must survive across fetches in one
     loop and be rebuilt (old connector closed) when the loop changes."""
 
-    class _Resp:
-        status = 200
-        headers = {"Content-Type": "text/html"}
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *exc):
-            return False
-
-        async def text(self):
-            return "hello"
-
     class _CountingSession:
         constructed = 0
 
@@ -276,7 +263,7 @@ def test_shared_session_reused_within_loop_and_swapped_across(monkeypatch):
             pass
 
         def get(self, url, **kwargs):
-            return _Resp()
+            return FakeResp(200, "hello")
 
     monkeypatch.setattr(hc.NetworkFetcher, "validate_url_target",
                         staticmethod(lambda url: True))
@@ -300,21 +287,6 @@ def test_robots_txt_fetched_once_per_crawl(monkeypatch):
               "Sitemap: https://s.test/map.xml\n")
     gets = {"n": 0}
 
-    class _Resp:
-        status = 200
-
-        def __init__(self, body):
-            self._body = body
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *exc):
-            return False
-
-        async def text(self):
-            return self._body
-
     class _Session:
         def __init__(self, *a, **k):
             pass
@@ -327,7 +299,7 @@ def test_robots_txt_fetched_once_per_crawl(monkeypatch):
 
         def get(self, url, timeout=None, **kwargs):
             gets["n"] += 1
-            return _Resp(robots)
+            return FakeResp(200, robots)
 
     monkeypatch.setattr(hc.aiohttp, "ClientSession", _Session)
     planner = hc.CrawlerPlanner(TempConfig("/tmp/robots-once", {
@@ -436,10 +408,10 @@ def test_junk_detector_single_marker_short_page_passes():
             "Then pick the sync menu and confirm the folder. "
             "Finally restart the app so the change takes effect today.")
     assert len(real) < 600
-    assert hc.HoardCore._detect_junk(real, None, {}, 0.5) is None
+    assert hc.HoardCore._detect_junk(real, 0.5) is None
     shell = ("Please click here to continue. Sign in to see this content. "
              "Forgot your password?")
-    reason = hc.HoardCore._detect_junk(shell, None, {}, 0.5)
+    reason = hc.HoardCore._detect_junk(shell, 0.5)
     assert reason is not None and reason.startswith("boilerplate:")
 
 
@@ -595,10 +567,12 @@ def test_config_manager_instances_are_isolated(tmp_path):
     b.write_text("[storage]\nroot_dir = 'vb'\n", encoding="utf-8")
     ca = hc.ConfigManager(config_path=str(a))
     cb = hc.ConfigManager(config_path=str(b))
-    assert ca.get("storage.root_dir") == "va"
+    # Explicit configs resolve relative storage against the config dir.
+    assert ca.get("storage.root_dir").endswith("/va")
+    assert os.path.isabs(ca.get("storage.root_dir"))
     assert ca.get("cache.ttl_seconds") == 5          # from file
     assert ca.get("cache.ttl_seconds") != cb.get("cache.ttl_seconds")  # default
-    assert cb.get("storage.root_dir") == "vb"
+    assert cb.get("storage.root_dir").endswith("/vb")
     assert ca.get("network.ssrf_protection") is True  # defaults merged
     assert ca is not cb
 
@@ -609,12 +583,12 @@ def test_migrate_page_size_roundtrip(tmp_path):
     vault.index_document("https://mig.test/1",
                          [hc.Chunk(text="migration roundtrip payload",
                                    metadata={"header_path": "R"})], {})
-    assert vault.migrate_page_size(16384) is True
+    assert vault.migrate_page_size(16384) == "migrated"
     with vault._db() as (_conn, cur):
         assert cur.execute("PRAGMA page_size").fetchone()[0] == 16384
     hits = vault.search_vault("migration roundtrip", limit=3, hybrid=False)
     assert hits and hits[0].metadata["source_url"] == "https://mig.test/1"
-    assert vault.migrate_page_size(16384) is False  # idempotent
+    assert vault.migrate_page_size(16384) == "already"  # idempotent
 
 
 # ---------------------------------------------------------------------------

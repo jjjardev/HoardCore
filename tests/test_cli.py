@@ -546,3 +546,195 @@ def test_cli_audit_rejects_claim_in_wrong_source(tmp_path, make_chunk):
     res = _run("_", "--action", "audit", "--artifact", str(art), cwd=cwd_s)
     assert res.returncode == 2
     assert "not in cited source" in res.stdout
+
+
+# --- Fix-round exit-code + --json honesty tests -----------------------------
+
+def _local_server_toml(tmp_path):
+    """Isolated config with SSRF off, for tests against a localhost server."""
+    (tmp_path / "hoardcore.toml").write_text(
+        f"[storage]\nroot_dir = '{tmp_path / 'data'}'\n"
+        "artifacts_dir = 'artifacts'\n\n"
+        "[embeddings]\nenabled=true\nmode='sparse'\ndim=64\nhybrid_search=true\n\n"
+        "[network]\ndefault_strategy='fast'\nenable_preflight=false\n"
+        "ssrf_protection=false\n",
+        encoding="utf-8")
+    return str(tmp_path)
+
+
+def _serve_once():
+    """Localhost server: /ok serves a real page, everything else 404s."""
+    import http.server
+    import threading
+
+    class _H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/ok":
+                body = (b"<html><head><title>Ok</title></head><body>"
+                        b"<h1>Alpha page</h1><p>alpha beta gamma delta "
+                        b"epsilon zeta eta theta iota kappa lambda mu nu xi "
+                        b"omicron pi rho sigma tau upsilon phi chi psi omega "
+                        b"with enough prose to be real content here.</p>"
+                        b"</body></html>")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                body = b"not found"
+                self.send_response(404)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+
+
+def test_cli_scrape_junk_exits_1_and_ok_exits_0(tmp_path):
+    cwd = _local_server_toml(tmp_path)
+    srv, base = _serve_once()
+    try:
+        ok = _run(base + "/ok", "--action", "scrape", "--strategy", "fast",
+                  cwd=cwd)
+        assert ok.returncode == 0, ok.stdout + ok.stderr
+        bad = _run(base + "/missing", "--action", "scrape",
+                   "--strategy", "fast", cwd=cwd)
+        # Nothing retrievable (404 junk) must fail, not "✅ Done" exit 0.
+        assert bad.returncode == 1, bad.stdout + bad.stderr
+    finally:
+        srv.shutdown()
+
+
+def test_cli_mixed_ingest_partial_success_exits_0(tmp_path):
+    cwd = _local_server_toml(tmp_path)
+    srv, base = _serve_once()
+    try:
+        res = _run("_", "--action", "ingest", "--strategy", "fast",
+                   "--urls", f"{base}/ok,{base}/missing", cwd=cwd)
+        # Documented contract: 0 when at least one source was ingested.
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert "ingested 1" in res.stdout
+    finally:
+        srv.shutdown()
+
+
+def test_cli_batch_ssrf_refusal_exits_2(tmp_path):
+    """An SSRF refusal inside a --urls batch is a hard error (2), not a
+    generic per-URL failure (1). Preflight + a cookie config makes the
+    fetcher raise SSRF_BLOCKED deterministically, no network involved."""
+    (tmp_path / "hoardcore.toml").write_text(
+        f"[storage]\nroot_dir = '{tmp_path / 'data'}'\n\n"
+        "[embeddings]\nenabled=true\nmode='sparse'\ndim=64\n"
+        "hybrid_search=true\n\n"
+        "[network]\ndefault_strategy='fast'\nenable_preflight=true\n"
+        "ssrf_protection=true\n\n"
+        "[auth]\ncookie_string = 'cf_clearance=testtoken'\n",
+        encoding="utf-8")
+    res = _run("_", "--action", "ingest", "--strategy", "fast",
+               "--urls", "http://127.0.0.1:9/secret", cwd=str(tmp_path))
+    assert res.returncode == 2, res.stdout + res.stderr
+
+
+def test_cli_audit_zero_claims_exits_2(tmp_path):
+    """A tagless artifact must not pass vacuously (0/0 = 0.0% + all ✓)."""
+    cwd = _isolated_toml(tmp_path)
+    art = tmp_path / "artifacts" / "probe.md"
+    art.parent.mkdir()
+    art.write_text("# Probe\n\nPlain prose with no citation tags at all.\n",
+                   encoding="utf-8")
+    res = _run("_", "--action", "audit", "--artifact", "artifacts/probe.md",
+               cwd=cwd)
+    assert res.returncode == 2, res.stdout + res.stderr
+    assert "vacuous" in res.stderr
+
+
+def test_cli_lint_flat_artifact_is_not_moved(tmp_path):
+    """Read-only actions must not reorganize artifacts: linting a flat
+    artifact by path finds it where it was given (previously the file was
+    moved to a day folder first and lint reported 'not found')."""
+    cwd = _isolated_toml(tmp_path)
+    art = tmp_path / "artifacts" / "probe.md"
+    art.parent.mkdir()
+    art.write_text("# Probe\n\nPlain prose with no citation tags at all.\n",
+                   encoding="utf-8")
+    res = _run("_", "--action", "lint", "--artifact", "artifacts/probe.md",
+               cwd=cwd)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert art.exists()
+
+
+def test_cli_research_and_check_json_stdout_is_pure(tmp_path):
+    cwd = _isolated_toml(tmp_path)
+    res = _run("_", "--action", "research", "--query", "unanswerable xyzzy",
+               "--discover", "0", "--recall", "3", "--json", cwd=cwd)
+    payload = json.loads(res.stdout)  # raises if stdout carries progress text
+    assert payload["action"] == "research" and payload["written"] is False
+    assert res.returncode == 1
+
+    res = _run("_", "--action", "check", "--json", cwd=cwd)
+    payload = json.loads(res.stdout)
+    assert payload["ok"] is True
+    assert res.returncode == 0
+
+
+def test_cli_lint_json(tmp_path):
+    cwd = _isolated_toml(tmp_path)
+    art = tmp_path / "probe.md"
+    art.write_text("# Probe\n\nPlain prose.\n", encoding="utf-8")
+    res = _run("_", "--action", "lint", "--artifact", str(art), "--json",
+               cwd=cwd)
+    assert res.returncode == 0, res.stdout + res.stderr
+    payload = json.loads(res.stdout)
+    assert payload["counts"]["error"] == 0
+
+
+def test_cli_audit_zero_claims_json_emits_document(tmp_path):
+    """Under --json the vacuous-pass refusal is still one JSON document on
+    stdout (agent consumers must never face a prose-only error path)."""
+    cwd = _isolated_toml(tmp_path)
+    art = tmp_path / "artifacts" / "probe.md"
+    art.parent.mkdir()
+    art.write_text("# Probe\n\nPlain prose with no citation tags at all.\n",
+                   encoding="utf-8")
+    res = _run("_", "--action", "audit", "--artifact", "artifacts/probe.md",
+               "--json", cwd=cwd)
+    assert res.returncode == 2, res.stdout + res.stderr
+    payload = json.loads(res.stdout)
+    assert payload["action"] == "audit"
+    assert payload["total"] == 0
+    assert "vacuous" in payload["error"]
+
+
+def test_cli_audit_missing_artifact_json(tmp_path):
+    cwd = _isolated_toml(tmp_path)
+    res = _run("_", "--action", "audit", "--artifact", "nope.md", "--json",
+               cwd=cwd)
+    assert res.returncode == 2
+    payload = json.loads(res.stdout)
+    assert payload["action"] == "audit"
+    assert "not found" in payload["error"]
+
+
+def test_cli_verify_missing_claim_json(tmp_path):
+    """Usage errors under --json are JSON documents too, not stderr prose."""
+    cwd = _isolated_toml(tmp_path)
+    res = _run("_", "--action", "verify", "--json", cwd=cwd)
+    assert res.returncode == 2
+    payload = json.loads(res.stdout)
+    assert payload["action"] == "verify"
+    assert "--claim" in payload["error"]
+
+
+def test_cli_unknown_flag_json(tmp_path):
+    cwd = _isolated_toml(tmp_path)
+    res = _run("_", "--action", "verify", "--json", "--recal", "5", cwd=cwd)
+    assert res.returncode == 2
+    payload = json.loads(res.stdout)
+    assert payload["action"] == "verify"
+    assert payload["exit"] == 2

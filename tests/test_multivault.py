@@ -7,6 +7,9 @@ and backward compatibility of a single vault name.
 
 import asyncio
 import os
+import sqlite3
+
+import pytest
 
 import hoardcore as hc
 from tests.conftest import TempConfig
@@ -17,6 +20,21 @@ def _scraper(tmp_path, monkeypatch, names=("va", "vb")):
     cfg = TempConfig(str(tmp_path))
     monkeypatch.setattr(hc, "ConfigManager", lambda: cfg)
     return hc.HoardCore(list(names))
+
+
+def _seed_vault(tmp_path, name, docs):
+    """Seed a vault DB through a WRITABLE manager (companions are physically
+    read-only once HoardCore opens them: mode=ro if the DB exists, a sealed
+    empty memory shell if it does not). Call BEFORE _scraper()."""
+    cfg = TempConfig(str(tmp_path))
+    vm = hc.VaultManager(cfg, name)
+    for url, text, header in docs:
+        vm.index_document(
+            url,
+            [hc.Chunk(text=text, metadata={"header_path": header,
+                                           "source": url})],
+            {})
+    vm._pool.close_all()
 
 
 def test_multiple_names_build_primary_and_companions(tmp_path, monkeypatch):
@@ -49,26 +67,25 @@ def test_comma_list_string_splits_names(tmp_path, monkeypatch):
 
 
 def test_search_fuses_across_vaults_and_dedups(tmp_path, monkeypatch):
+    shared = "the shadow echo pulsed across every vault"
+    # One chunk unique to the primary, one unique to the companion, and one
+    # with identical text in BOTH vaults. The companion is seeded through a
+    # writable manager before HoardCore opens it read-only.
+    _seed_vault(tmp_path, "vb", [
+        ("https://mv.test/b", "a magneto storm rattled the instruments", "B"),
+        ("https://mv.test/shared", shared, "S"),
+    ])
     scraper = _scraper(tmp_path, monkeypatch)
     primary, companion = scraper.vaults
-    # One chunk unique to the primary, one unique to the companion, and one
-    # with identical text in BOTH vaults.
     primary.index_document(
         "https://mv.test/a",
         [hc.Chunk(text="a supernova explosion reshaped the nebula",
                   metadata={"header_path": "A", "source": "https://mv.test/a"})],
         {})
-    companion.index_document(
-        "https://mv.test/b",
-        [hc.Chunk(text="a magneto storm rattled the instruments",
-                  metadata={"header_path": "B", "source": "https://mv.test/b"})],
+    primary.index_document(
+        "https://mv.test/shared",
+        [hc.Chunk(text=shared, metadata={"header_path": "S", "source": "https://mv.test/shared"})],
         {})
-    shared = "the shadow echo pulsed across every vault"
-    for vault in (primary, companion):
-        vault.index_document(
-            "https://mv.test/shared",
-            [hc.Chunk(text=shared, metadata={"header_path": "S", "source": "https://mv.test/shared"})],
-            {})
 
     # An identical chunk in BOTH vaults dedups to a single hit while scoring
     # once per vault.
@@ -94,13 +111,11 @@ def test_search_single_vault_short_circuits(tmp_path, monkeypatch):
 
 
 def test_verify_claim_folds_across_vaults(tmp_path, monkeypatch):
+    _seed_vault(tmp_path, "vb", [
+        ("https://mv.test/vonly",
+         "the marmoset population tripled after the monsoon", "V"),
+    ])
     scraper = _scraper(tmp_path, monkeypatch)
-    companion = scraper.vaults[1]
-    companion.index_document(
-        "https://mv.test/vonly",
-        [hc.Chunk(text="the marmoset population tripled after the monsoon",
-                  metadata={"header_path": "V", "source": "https://mv.test/vonly"})],
-        {})
     # Claim that exists verbatim ONLY in the secondary vault still verifies.
     assert scraper.verify_claim("the marmoset population tripled after the monsoon") == "verified"
     # Gibberish nowhere in any vault stays UNVERIFIED.
@@ -121,14 +136,9 @@ def test_verify_claim_partial_folds(tmp_path, monkeypatch):
 
 
 def test_verify_hint_folds_across_vaults(tmp_path, monkeypatch):
-    scraper = _scraper(tmp_path, monkeypatch)
-    companion = scraper.vaults[1]
     phrase = "the walrus colony harvests kelp in deep winter"
-    companion.index_document(
-        "https://mv.test/hint",
-        [hc.Chunk(text=phrase,
-                  metadata={"header_path": "H", "source": "https://mv.test/hint"})],
-        {})
+    _seed_vault(tmp_path, "vb", [("https://mv.test/hint", phrase, "H")])
+    scraper = _scraper(tmp_path, monkeypatch)
     hint = scraper.verify_hint("walrus harvest kelp during winter", recall=5)
     assert hint is not None
     assert "walrus" in hint and "kelp" in hint
@@ -137,14 +147,10 @@ def test_verify_hint_folds_across_vaults(tmp_path, monkeypatch):
 def test_audit_ingested_any_vault(tmp_path, monkeypatch):
     """A [V#N] whose Source Link URL has chunks only in a secondary vault must
     still pass the INGESTED link of the audit chain."""
-    scraper = _scraper(tmp_path, monkeypatch)
     url = "https://mv.test/companion-only"
     quote = "the auk colony numbers quadrupled in a single breeding season"
-    scraper.vaults[1].index_document(
-        url,
-        [hc.Chunk(text=f"Study found {quote}",
-                  metadata={"header_path": "Auk", "source": url})],
-        {})
+    _seed_vault(tmp_path, "vb", [(url, f"Study found {quote}", "Auk")])
+    scraper = _scraper(tmp_path, monkeypatch)
     artifact = os.path.join(str(tmp_path), "audit.md")
     with open(artifact, "w", encoding="utf-8") as fh:
         fh.write(f'The report says "{quote}" [V#1].\n\n'
@@ -160,13 +166,38 @@ def test_audit_ingested_any_vault(tmp_path, monkeypatch):
 def test_fetch_search_action_routes_through_fusion(tmp_path, monkeypatch):
     """The search action must go through `_search_across_vaults` so companion
     vaults contribute recall."""
+    _seed_vault(tmp_path, "vb", [
+        ("https://mv.test/only-second",
+         "only the second vault knows about quark gluon plasmas", "Q"),
+    ])
     scraper = _scraper(tmp_path, monkeypatch)
-    scraper.vaults[1].index_document(
-        "https://mv.test/only-second",
-        [hc.Chunk(text="only the second vault knows about quark gluon plasmas",
-                  metadata={"header_path": "Q", "source": "https://mv.test/only-second"})],
-        {})
     res = asyncio.run(scraper.fetch("https://mv.test/only-second", action="search",
                                     query="quark gluon plasma", max_results=5))
     texts = [c["text"] for c in res]
     assert any("quark gluon" in t for t in texts)
+
+
+def test_missing_companion_creates_no_files(tmp_path, monkeypatch):
+    """A companion that does not exist yet must not be created by opening
+    it: no directory, no vault.db — reads see an empty vault."""
+    scraper = _scraper(tmp_path, monkeypatch)
+    assert scraper.vaults[1].read_only is True
+    assert not os.path.exists(os.path.join(str(tmp_path), "vb"))
+    assert scraper._search_across_vaults("anything at all", limit=5,
+                                         hybrid=False) == []
+
+
+def test_existing_companion_is_physically_read_only(tmp_path, monkeypatch):
+    _seed_vault(tmp_path, "vb", [
+        ("https://mv.test/b", "a magneto storm rattled the instruments", "B"),
+    ])
+    scraper = _scraper(tmp_path, monkeypatch)
+    companion = scraper.vaults[1]
+    assert companion.search_vault("magneto storm", hybrid=False)
+    with pytest.raises(sqlite3.OperationalError):
+        companion.index_document(
+            "https://mv.test/x",
+            [hc.Chunk(text="must not persist anywhere at all",
+                      metadata={"header_path": "X",
+                                "source": "https://mv.test/x"})],
+            {})

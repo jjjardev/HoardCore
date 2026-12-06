@@ -9,43 +9,86 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import hoardcore as hc  # noqa: E402
 
+# Capture the real defaults factory at import time: several tests
+# monkeypatch hc.ConfigManager with a zero-arg lambda, after which
+# hc.ConfigManager._defaults no longer exists.
+_REAL_CONFIG_DEFAULTS = hc.ConfigManager._defaults
+
 
 class TempConfig:
     """Minimal stand-in for ConfigManager.
 
-    Uses the real module-level defaults so tests exercise real code paths,
-    but redirects the vault/filesystem writes away from the user's data.
+    Derives from the REAL defaults (single source: the shipped template
+    via ConfigManager._defaults) with only the named test overrides
+    below differing — tests/test_config_defaults.py pins the parity
+    contract. Redirects vault/filesystem writes to the temp root.
     """
 
     def __init__(self, root: str, overrides: dict | None = None):
         self._root = root
         self._overrides = overrides or {}
+        self._config = _REAL_CONFIG_DEFAULTS(None)
+        self._config["general"].update(
+            {"timeout_seconds": 10, "user_agent": "hctest"})
+        self._config["network"].update(
+            {"default_strategy": "fast", "enable_preflight": False})
+        self._config["crawler"]["respect_robots"] = False
+        self._config["storage"].update(
+            {"root_dir": root, "save_binary": False, "save_raw_html": False})
+        self._config["embeddings"].update(
+            {"mode": "sparse", "dim": 64, "conf_low_abs": 0.013})
+        self._config["indexer"]["parallel"] = False
+        self._config["discovery"].update(
+            {"max_retries": 1, "backoff_seconds": 0.05})
 
     def get(self, path: str, default=None):
         if path in self._overrides:
             return self._overrides[path]
-        keys = path.split(".")
-        value = {
-            "general": {"timeout_seconds": 10, "max_retries": 1, "user_agent": "hctest"},
-            "network": {"default_strategy": "fast", "enable_preflight": False},
-            "auth": {"cookie_string": ""},
-            "solver": {"enabled": False, "url": "http://localhost:8191/v1", "solver_timeout": 60},
-            "storage": {"root_dir": self._root, "save_binary": False, "save_raw_html": False},
-            "parsers": {"enable_pdf": True, "enable_docx": True, "enable_epub": True, "enable_pdf_ocr": True},
-            "crawler": {"respect_robots": False, "sitemap_limit": 500, "parallel_workers": 2},
-            "indexer": {"enable_fts": True, "search_limit": 20, "near_dedup": False, "near_dedup_threshold": 3},
-            "embeddings": {"enabled": True, "mode": "sparse", "dense_model": "BAAI/bge-small-en-v1.5", "dim": 64, "mrl_dims": 0, "hybrid_search": True, "top_k": 40, "conf_mode": "relative", "conf_high_abs": 0.025, "conf_low_abs": 0.013},
-            "discovery": {"enabled": True, "max_results": 10, "top_rank": 6, "max_retries": 1, "backoff_seconds": 0.05},
-            "research": {"answer_first": True, "filter_low": True},
-            "chunking": {"max_tokens": 512, "overlap_tokens": 50, "strategy": "heading"},
-            "cache": {"ttl_seconds": 86400},
-        }
-        for key in keys:
+        value = self._config
+        for key in path.split("."):
             if isinstance(value, dict) and key in value:
                 value = value[key]
             else:
                 return default
         return value
+
+
+class FakeResp:
+    """aiohttp response stand-in shared by the suite: `text()` and a
+    `content.read()` (the engine streams bodies via content.read for its
+    size cap, so doubles must serve both shapes identically)."""
+
+    def __init__(self, status=200, body="", headers=None):
+        self.status = status
+        self._body = body
+        self.headers = (headers if headers is not None
+                        else {"Content-Type": "text/html"})
+        self.charset = "utf-8"
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def text(self):
+        return self._body
+
+    @property
+    def content(self):
+        body = (self._body.encode("utf-8") if isinstance(self._body, str)
+                else self._body)
+
+        class _Content:
+            async def read(self, _n=-1):
+                return body
+
+            async def iter_chunked(self, _n: int = 65536):
+                _step = _n or 65536
+                for _i in range(0, len(body), _step):
+                    yield body[_i:_i + _step]
+
+        return _Content()
 
 
 @pytest.fixture()

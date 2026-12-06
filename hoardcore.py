@@ -20,7 +20,7 @@ Usage (short form; legacy `URL --action ...` and `_ --action ...` still work):
 """
 from __future__ import annotations
 
-__version__ = "0.17.9"
+__version__ = "0.18.0"
 
 import argparse
 import asyncio
@@ -53,8 +53,8 @@ from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from html import unescape as _html_unescape
 from itertools import combinations
-from typing import Any
-from urllib.parse import parse_qs, unquote, urlencode, urlparse, urlunparse
+from typing import Any, NoReturn
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse, urlunparse
 
 # --- GUARANTEED DEPENDENCIES (Installed via Makefile) ---
 import aiohttp
@@ -99,10 +99,8 @@ _BINARY_IMPORTED = False
 # transitively, but sparse-mode-only installs can live without it.
 try:
     import numpy as _np
-    NP_AVAILABLE = True
 except ImportError:
     _np = None
-    NP_AVAILABLE = False
 
 # curl_cffi is optional but highly recommended (installed via Makefile)
 try:
@@ -111,7 +109,8 @@ try:
 except ImportError:
     curl_requests = None  # type: ignore[assignment]
     CURL_AVAILABLE = False
-    print("Warning: curl_cffi not found. Advanced TLS impersonation disabled.", file=sys.stderr)
+    # No import-time warning: it fired before --log-level existed and broke
+    # stdout discipline for importers. _fetch_curl_cffi warns once instead.
 
 # curl_cffi is a native extension: a malformed/203 response can abort the whole
 # process with `munmap_chunk(): invalid pointer`, which no Python try/except
@@ -125,18 +124,34 @@ except Exception:
     sys.exit(3)
 p = json.load(sys.stdin)
 try:
-    r = cr.get(p["url"], cookies=p.get("cookies"), headers=p.get("headers"),
-               impersonate=p.get("impersonate", "chrome120"),
-               timeout=p.get("timeout", 30))
+    # Redirects are NOT followed here: the parent validates every hop
+    # before fetching it (SSRF). Older curl_cffi builds without redirect
+    # control fall back to internal following; the parent then validates
+    # the final URL exactly as before.
+    try:
+        r = cr.get(p["url"], cookies=p.get("cookies"), headers=p.get("headers"),
+                   impersonate=p.get("impersonate", "chrome120"),
+                   timeout=p.get("timeout", 30), allow_redirects=False)
+    except TypeError:
+        r = cr.get(p["url"], cookies=p.get("cookies"), headers=p.get("headers"),
+                   impersonate=p.get("impersonate", "chrome120"),
+                   timeout=p.get("timeout", 30))
     ct = r.headers.get("Content-Type", "text/plain").split(";")[0].strip()
     out = {"status": r.status_code,
            "final_url": str(getattr(r, "url", p["url"]) or p["url"]),
+           "location": r.headers.get("Location"),
            "content_type": ct, "text": None, "binary_b64": None}
     if r.status_code == 200:
-        if "text" in ct or not getattr(r, "content", None):
+        content = getattr(r, "content", None) or b""
+        if len(content) > p.get("max_bytes", 20000000):
+            out["error"] = "BODY_TOO_LARGE"
+        elif b"%PDF" in content[:1024]:
+            out["binary_b64"] = base64.b64encode(content).decode("ascii")
+            out["content_type"] = "application/pdf"
+        elif "text" in ct or not content:
             out["text"] = r.text
         else:
-            out["binary_b64"] = base64.b64encode(r.content).decode("ascii")
+            out["binary_b64"] = base64.b64encode(content).decode("ascii")
     print(json.dumps(out))
 except Exception as exc:
     print(json.dumps({"error": str(exc)}))
@@ -166,6 +181,39 @@ class Chunk:
 # 2. CONFIGURATION MANAGER
 # =============================================================================
 
+# SIEGE defaults ([solve]): shared by ConfigManager._defaults and the engine's
+# fallbacks, so a config stub that omits [solve] (tests, minimal TOML) still
+# gets the full protocol instead of silently disabling it.
+DEFAULT_SOLVE_FACETS = ("mechanisms and underlying science,state of the art 2026,"
+                        "known barriers and impossibility results,"
+                        "benchmarks and evaluation methods,"
+                        "leading critiques and failure modes")
+DEFAULT_SOLVE_REFINEMENTS = "review,critique,limitations,benchmark,replication,2026"
+DEFAULT_SOLVE_BARRIERS = ("no known,open problem,remains unsolved,unproven,"
+                          "lower bound,np-hard,impossible,"
+                          "has not been demonstrated,fundamental limit,"
+                          "major unsolved,yet to be demonstrated,no evidence that")
+
+# Topic-agnostic barrier *classes* (regex), tried when no phrase-list hit
+# lands in a chunk. Each record is labelled with its class so the dossier
+# never presents a projection caveat as an impossibility theorem.
+_BARRIER_CLASSES: list[tuple[str, re.Pattern[str]]] = [
+    ("projection-shortfall", re.compile(
+        r"\b(?:remain|remains|projected|forecast)\b[^.!?]{0,80}"
+        r"\bbelow\s+\d+(?:\.\d+)?\s*%", re.I)),
+    ("target-shortfall", re.compile(
+        r"\b(?:fail|fails|failed|fall|falls|unable|shortfall)\b[^.!?]{0,60}"
+        r"\b(?:meet|reach|achiev\w+|target)\b", re.I)),
+    ("challenge", re.compile(
+        r"\b(?:considerable|significant|major|substantial|serious)\s+challenge\b"
+        r"|\bchallenge of\b", re.I)),
+    ("constraint-limit", re.compile(
+        r"\bconstrain\w*\b[^.!?]{0,60}\blimits?\b", re.I)),
+    ("author-caveat", re.compile(
+        r"\brelatively optimistic\b|\bmay be more severe\b"
+        r"|\bmore severe than presented\b", re.I)),
+]
+
 DEFAULT_CONFIG = f"""
 # HoardCore v{__version__} Configuration
 
@@ -180,6 +228,9 @@ ssrf_protection = true            # refuse non-public (private/local/link-local)
                                   # and non-http(s) fetch targets, and re-check
                                   # every redirect hop. Disable only on trusted
                                   # isolated networks.
+max_body_bytes = 20000000         # hard cap on any single fetched/local body
+                                  # (20 MB default): a hostile or broken server
+                                  # must not be able to OOM the process.
 
 [auth]
 cookie_string = ""
@@ -306,16 +357,19 @@ max_per_source = 2       # cap recall chunks per source URL so one rich page
 passes = 2                # siege passes: each pass re-hunts only the fronts that
                          # are still unsaturated (0/None = front hunt runs once)
 sources_per_front = 4     # DISCOVER budget per front per pass
-facets = "mechanisms and underlying science,state of the art 2026,known barriers and impossibility results,benchmarks and evaluation methods,leading critiques and failure modes"
+facets = "{DEFAULT_SOLVE_FACETS}"
                          # default attack fronts when --fronts is not given:
                          # "<task> — <facet>" becomes one front query each
-refinements = "review,critique,limitations,benchmark,replication,2026"
+refinements = "{DEFAULT_SOLVE_REFINEMENTS}"
                          # terms cycled into re-hunt queries for unsaturated fronts
-barrier_patterns = "no known,open problem,remains unsolved,unproven,lower bound,np-hard,impossible,has not been demonstrated,fundamental limit,major unsolved,yet to be demonstrated,no evidence that"
+barrier_patterns = "{DEFAULT_SOLVE_BARRIERS}"
+barrier_classes = true        # regex barrier classes (projection-shortfall,
+                              # challenge, ...) in addition to the phrase list
                          # phrases that mark a *claimed* barrier in recalled text
 bridge_threshold = 0.55   # cosine to a front centroid for a chunk to count as
                          # "near" that front (bridge evidence: near >= 2 fronts)
 bridge_top_k = 8          # max bridge candidates surfaced in the dossier
+tension_min_shared = 5    # min shared tokens for a cross-front tension to count
 saturation_min_sources = 3  # a front with fewer distinct sources is unsaturated
 topic_anchor_min = 1      # recalled chunks must mention >= N main-question anchors
 entity_anchor_min = 1     # ... and >= N place/entity anchors (auto-extracted from capitals)
@@ -331,6 +385,9 @@ max_results = 10
 top_rank = 6                   # ingest only the top-N ranked results
 max_retries = 2                # per-provider transient-failure retries
 backoff_seconds = 1.5          # exponential backoff base
+demote_hosts = "researchgate.net"  # hosts demoted in discovery ranking
+                              # (junk-host pages); PDFs are sequenced
+                              # after plain HTML in the first wave
 
 [chunking]
 max_tokens = 512
@@ -359,6 +416,12 @@ enabled = true                       # discover entry-point plugins (hoardcore.p
 
 [cache]
 ttl_seconds = 86400              # 24 hours
+
+[verify]
+hint_vector = false       # opt-in: add a semantic (vector) assist to
+                          # verify --hint's nearest-phrase rescue. Off by
+                          # default: FTS hints are exact-phrase, vector hints
+                          # can suggest paraphrases that will not verify.
 """
 
 class ConfigManager:
@@ -378,21 +441,52 @@ class ConfigManager:
     def __init__(self, config_path: str | None = None):
         if not hasattr(self, '_initialized'):
             self._config: dict[str, Any] = {}
-            self.config_path = config_path or self.CONFIG_PATH
+            _env_path = os.environ.get("HOARDCORE_CONFIG")
+            # Explicit pinning: --config flag or HOARDCORE_CONFIG env. An
+            # explicit path that does not exist is an error (never silently
+            # minted), and relative storage paths resolve against its dir.
+            self._explicit_config = config_path is not None or bool(_env_path)
+            self.config_path = config_path or _env_path or self.CONFIG_PATH
+            self.config_path_resolved = os.path.abspath(self.config_path)
             self._load()
             self._initialized = True
 
     def _load(self) -> None:
         if not os.path.exists(self.config_path):
+            if self._explicit_config:
+                raise FileNotFoundError(
+                    f"explicit config not found: {self.config_path}")
             logger.info(f"Creating default config: {self.config_path}")
             with open(self.config_path, 'w', encoding='utf-8') as f:
                 f.write(DEFAULT_CONFIG.strip())
+            # cwd destiny warning: a config in a parent directory is
+            # IGNORED by default resolution — say so loudly (stderr via
+            # logging) instead of letting an agent verify against a
+            # silently-minted empty vault in a subdirectory.
+            _parent = os.path.dirname(os.path.abspath(os.getcwd()))
+            while True:
+                _candidate = os.path.join(_parent, self.CONFIG_PATH)
+                if os.path.exists(_candidate):
+                    logger.warning(
+                        f"Created NEW config at {self.config_path_resolved}; "
+                        f"parent config {_candidate} is IGNORED (cwd "
+                        "resolution). Pass --config or set "
+                        "HOARDCORE_CONFIG to pin it.")
+                    break
+                _next = os.path.dirname(_parent)
+                if _next == _parent:
+                    break
+                _parent = _next
 
         try:
             with open(self.config_path, 'rb') as f:
                 self._config = tomllib.load(f)
         except Exception as e:
-            logger.warning(f"Config parse error: {e}. Using defaults.")
+            # Loud, not silent: every setting in the file (cookies, solver,
+            # an intentional ssrf_protection=false) is about to be ignored.
+            logger.error(
+                f"Config parse error in {self.config_path}: {e}. ALL "
+                "settings in this file are being IGNORED; using defaults.")
             self._config = self._defaults()
 
         defaults = self._defaults()
@@ -404,35 +498,25 @@ class ConfigManager:
                     if sub_key not in self._config[key]:
                         self._config[key][sub_key] = sub_value
 
+        if self._explicit_config:
+            # Relative storage paths resolve against the CONFIG FILE's
+            # directory, not the process cwd — pinning must mean the same
+            # vaults from any cwd.
+            _cfg_dir = os.path.dirname(self.config_path_resolved)
+            _storage = self._config.get("storage") or {}
+            for _k in ("root_dir", "artifacts_dir", "local_dir"):
+                _v = _storage.get(_k)
+                if _v and not os.path.isabs(_v):
+                    _storage[_k] = os.path.normpath(
+                        os.path.join(_cfg_dir, _v))
+
     def _defaults(self) -> dict[str, Any]:
-        return {
-            "general": {"timeout_seconds": 30, "user_agent": "HoardCore/5.0"},
-            "network": {"default_strategy": "aggressive", "enable_preflight": True, "ssrf_protection": True},
-            "auth": {"cookie_string": ""},
-            "solver": {"enabled": False, "url": "http://localhost:8191/v1", "urls": "", "solver_timeout": 60, "session_reuse": True},
-            "storage": {"root_dir": "hoardcore_data", "artifacts_dir": "artifacts", "artifacts_by_day": True, "grounding_subdir": "grounding", "local_dir": "local_inputs", "save_binary": True, "save_raw_html": False, "page_size": 16384},
-            "parsers": {"enable_pdf": True, "enable_docx": True, "enable_epub": True, "enable_pdf_ocr": True},
-            "crawler": {"respect_robots": True, "sitemap_limit": 500, "sitemap_index_depth": 3, "parallel_workers": 5},
-            "indexer": {"enable_fts": True, "search_limit": 20, "parallel": True,
-                        "near_dedup": False, "near_dedup_threshold": 3},
-            "embeddings": {"enabled": True, "mode": "dense", "dense_model": "BAAI/bge-small-en-v1.5", "dim": 256, "mrl_dims": 0, "hybrid_search": True, "top_k": 40, "conf_mode": "relative", "conf_high_abs": 0.025, "conf_low_abs": 0.020, "quantize": "float32", "fts_fast_path": True, "recency_half_life_days": 0, "reranker_model": "", "batch_size": 16, "cache_dir": "", "offline": False},
-            "research": {"answer_first": True, "filter_low": True, "max_per_source": 2},
-            "solve": {"passes": 2, "sources_per_front": 4,
-                      "facets": DEFAULT_SOLVE_FACETS,
-                      "refinements": DEFAULT_SOLVE_REFINEMENTS,
-                      "barrier_patterns": DEFAULT_SOLVE_BARRIERS,
-                      "bridge_threshold": 0.55, "bridge_top_k": 8,
-                      "tension_min_shared": 5,
-                      "topic_anchor_min": 1, "front_overlap_min": 1,
-                      "entity_anchor_min": 1, "required_anchors": "",
-                      "relevance_fallback": True, "topic_anchors": "",
-                      "saturation_min_sources": 3, "answer_first": True},
-            "discovery": {"max_results": 10, "top_rank": 6, "max_retries": 2, "backoff_seconds": 1.5},
-            "chunking": {"max_tokens": 512, "overlap_tokens": 50, "strategy": "heading"},
-            "retrieval": {"chrome_min_urls": 3},
-            "plugins": {"enabled": True},
-            "cache": {"ttl_seconds": 86400}
-        }
+        # Single source of truth: the shipped TOML template. Parsing it
+        # here (fresh dicts per call) keeps template and defaults from
+        # ever drifting apart — tests/test_config_defaults.py pins the
+        # equivalence, and SIEGE defaults interpolate from the constants
+        # above DEFAULT_CONFIG.
+        return tomllib.loads(DEFAULT_CONFIG)
 
     def get(self, path: str, default: Any = None) -> Any:
         keys = path.split('.')
@@ -473,19 +557,6 @@ def hamming64(a: int, b: int) -> int:
     """Popcount of the XOR of two 64-bit hashes (simhash near-dup distance)."""
     return bin(a ^ b).count("1")
 
-
-# SIEGE defaults ([solve]): shared by ConfigManager._defaults and the engine's
-# fallbacks, so a config stub that omits [solve] (tests, minimal TOML) still
-# gets the full protocol instead of silently disabling it.
-DEFAULT_SOLVE_FACETS = ("mechanisms and underlying science,state of the art 2026,"
-                        "known barriers and impossibility results,"
-                        "benchmarks and evaluation methods,"
-                        "leading critiques and failure modes")
-DEFAULT_SOLVE_REFINEMENTS = "review,critique,limitations,benchmark,replication,2026"
-DEFAULT_SOLVE_BARRIERS = ("no known,open problem,remains unsolved,unproven,"
-                          "lower bound,np-hard,impossible,"
-                          "has not been demonstrated,fundamental limit,"
-                          "major unsolved,yet to be demonstrated,no evidence that")
 
 # Near-duplicate index bucketing. To avoid loading the whole chunks_simhash
 # table for every ingest (O(N) memory + candidates), each stored simhash also
@@ -577,7 +648,9 @@ def normalize_claim(text: str) -> str:
     # NFKC folds full-width variants (FVPLUS "+"/FVHYPHEN) onto ASCII, and
     # unifies look-alike punctuation; do it on the translated string.
     norm = unicodedata.normalize("NFKC", t)
-    return re.sub(r"\s+", " ", norm).strip().lower()
+    # casefold (not lower): full Unicode case folding, so "STRASSE" ≡ "straße"
+    # and final sigma ς ≡ σ, matching the documented typography-blind promise.
+    return re.sub(r"\s+", " ", norm).strip().casefold()
 
 
 def _tidy_markdown_text(text: str) -> str:
@@ -785,6 +858,11 @@ class EmbeddingsEngine:
                 f"falling back to sparse lexical hashing."
             )
             self.mode = 'sparse'
+            # Reset dim to the configured sparse dim: keeping the assumed
+            # dense dim (e.g. 384) would write sparse blobs byte-identical in
+            # length to dense ones, and length-only staleness checks could
+            # then never tell them apart when dense recovers.
+            self.dim = int(self.config.get('embeddings.dim', 256))
             return
         if dim != self.base_dim:
             logger.warning(
@@ -1087,10 +1165,20 @@ class EmbeddingsEngine:
 
 # Ingest pipeline tuning (kept modest to stay lightweight)
 DB_TIMEOUT           = 30.0
-CONNECTION_POOL_SIZE = int(os.environ.get("HC_POOL_SIZE", "8"))
-CHUNK_BATCH_SIZE     = 50
+
+
+def _env_int(name: str, default: int) -> int:
+    """Parse an integer env var; a malformed value falls back to the default
+    instead of making the whole module unimportable."""
+    try:
+        return int(os.environ.get(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+
+
+CONNECTION_POOL_SIZE = _env_int("HC_POOL_SIZE", 8)
 PIPELINE_QUEUE_SIZE  = 20
-WORKER_THREADS       = int(os.environ.get("HC_WORKERS", "4"))
+WORKER_THREADS       = _env_int("HC_WORKERS", 4)
 
 # Schema versioning (G3): PRAGMA user_version is the source of truth.
 # 0 = legacy unversioned vault (pre-0.9.0 inline migrations still run), which
@@ -1109,25 +1197,59 @@ class ConnectionPool:
     """
 
     def __init__(self, db_path: str, pool_size: int = CONNECTION_POOL_SIZE,
-                 page_size: int = 16384):
+                 page_size: int = 16384, read_only: bool = False,
+                 memory_name: str | None = None):
         self.db_path = db_path
         self.pool_size = pool_size
         self.page_size = page_size
+        self._read_only = read_only
+        self._memory_name = memory_name
+        self._memory_sealed = False
         self._pool: queue.Queue = queue.Queue(maxsize=pool_size)
         for _ in range(pool_size):
             self._pool.put(self._create_connection())
 
     def _create_connection(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=DB_TIMEOUT,
-                               check_same_thread=False)
-        conn.execute(f"PRAGMA page_size = {self.page_size}")
-        conn.execute("PRAGMA journal_mode = WAL")
+        if self._memory_name:
+            # Shared-cache in-memory DB for read-only opens of MISSING
+            # vaults: reads see a freshly-initialized empty schema and no
+            # file is ever created on disk.
+            conn = sqlite3.connect(
+                f"file:{self._memory_name}?mode=memory&cache=shared",
+                uri=True, timeout=DB_TIMEOUT, check_same_thread=False)
+            conn.execute(f"PRAGMA page_size = {self.page_size}")
+            if self._memory_sealed:
+                conn.execute("PRAGMA query_only = ON")
+        elif self._read_only:
+            # Physical read-only: SQLite mode=ro — no WAL/journal writes,
+            # no schema creation, content writes fail at the engine.
+            uri = "file:" + quote(os.path.abspath(self.db_path)) + "?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=DB_TIMEOUT,
+                                   check_same_thread=False)
+        else:
+            conn = sqlite3.connect(self.db_path, timeout=DB_TIMEOUT,
+                                   check_same_thread=False)
+            conn.execute(f"PRAGMA page_size = {self.page_size}")
+            conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA mmap_size = 536870912")    # 512 MB mmap window
         conn.execute("PRAGMA temp_store = MEMORY")
         conn.execute("PRAGMA synchronous = NORMAL")
         conn.execute("PRAGMA cache_size = -64000")      # 64 MB page cache
         conn.execute("PRAGMA busy_timeout = 5000")
         return conn
+
+    def seal_memory(self) -> None:
+        """Make a shared-memory pool physically read-only (query_only) once
+        its schema is initialized: future connections inherit it, pooled
+        ones get it now."""
+        self._memory_sealed = True
+        conns: list[sqlite3.Connection] = []
+        while not self._pool.empty():
+            conns.append(self._pool.get_nowait())
+        for conn in conns:
+            with suppress(Exception):
+                conn.execute("PRAGMA query_only = ON")
+            self._pool.put(conn)
 
     def get(self, timeout: float = 30.0) -> sqlite3.Connection:
         """Acquire a connection, creating an overflow one if the pool is busy."""
@@ -1164,7 +1286,8 @@ class VaultManager:
 
     def __init__(self, config: ConfigManager, vault_name: str | None = None,
                  event_bus: EventBus | None = None,
-                 embeddings: EmbeddingsEngine | None = None):
+                 embeddings: EmbeddingsEngine | None = None,
+                 backfill: bool = True, read_only: bool = False):
         self.config = config
         self.vault_name = vault_name
         self.bus = event_bus
@@ -1181,9 +1304,13 @@ class VaultManager:
             self.vault_name = vault_name
             root_dir = os.path.join(root_dir, vault_name)
         self.root_dir = root_dir
-        os.makedirs(self.root_dir, exist_ok=True)
+        self.read_only = read_only
+        if not read_only:
+            os.makedirs(self.root_dir, exist_ok=True)
         self.artifacts_dir = config.get('storage.artifacts_dir', 'artifacts')
-        os.makedirs(self.artifacts_dir, exist_ok=True)
+        if not read_only:
+            os.makedirs(self.artifacts_dir, exist_ok=True)
+        self.root_dir = os.path.abspath(self.root_dir)
         self.db_path = os.path.join(self.root_dir, 'vault.db')
         # One EmbeddingsEngine is shared across companion vaults (multi-vault
         # reads previously built one engine — and, eagerly, one dense model —
@@ -1192,17 +1319,42 @@ class VaultManager:
         self.embeddings = embeddings or EmbeddingsEngine(config)
         self._vector_dim = self.embeddings.dim
         self.page_size = int(config.get('storage.page_size', 16384))
-        self._pool = ConnectionPool(self.db_path, CONNECTION_POOL_SIZE, self.page_size)
-        self._init_db()
+        # Physical read-only (cross-vault companions): an existing vault
+        # opens SQLite mode=ro with NO schema initialization; a MISSING
+        # vault gets an empty shared-memory schema instead of creating
+        # directories/DB files on disk (a typo'd companion name must not
+        # silently mint a vault). Content reads then behave exactly like
+        # an empty vault; content writes fail at the engine.
+        self._db_missing = bool(read_only
+                                and not os.path.exists(self.db_path))
+        if self._db_missing:
+            _mem = "hcro_" + hashlib.blake2b(
+                os.path.abspath(self.db_path).encode("utf-8"),
+                digest_size=8).hexdigest()
+            self._pool = ConnectionPool(self.db_path, CONNECTION_POOL_SIZE,
+                                        self.page_size, memory_name=_mem)
+            self._init_db()
+            self._pool.seal_memory()
+        else:
+            self._pool = ConnectionPool(self.db_path, CONNECTION_POOL_SIZE,
+                                        self.page_size, read_only=read_only)
+            if not read_only:
+                self._init_db()
         # Brute-force vector-scan cache (numpy matmul): keyed on the vault's
         # vector count so a rebuild happens exactly when a new row lands.
         # MUST exist before backfill_vectors(): a pending rebuild clears this
         # cache during __init__ (AttributeError on fresh/partially-vectorized
         # vaults otherwise).
         self._vec_mat_cache: dict[str, Any] = {"count": None}
-        self.backfill_vectors()
-        # Cross-URL ledger for recall-time chrome demotion (one-off on upgrade).
-        self.backfill_chunk_urls()
+        # Backfills are writes: read-only consumers (search/verify/audit/
+        # stats/... and cross-vault companions) pass backfill=False so that
+        # merely opening a vault never mutates its CONTENT as a side effect
+        # of reading. (A writable open may still create/initialize schema
+        # for a brand-new vault; read_only opens never touch disk at all.)
+        if backfill and not read_only:
+            self.backfill_vectors()
+            # Cross-URL ledger for recall-time chrome demotion (one-off).
+            self.backfill_chunk_urls()
 
         # Lazy-loaded cross-encoder reranker (embeddings.reranker_model).
         self._reranker = None
@@ -1314,6 +1466,15 @@ class VaultManager:
             cursor.execute(
                 "CREATE INDEX IF NOT EXISTS idx_chunk_urls_url ON chunk_urls(url)"
             )
+            # Tiny key/value store for one-off migration stamps (e.g.
+            # chunk_urls_backfilled) whose completion a count comparison
+            # cannot prove.
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS vault_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT
+                )
+            """)
 
             # Content-addressable chunk index for cross-document deduplication.
             # chunk_hash is the BLAKE2b-256 of the raw chunk text. The vector
@@ -1645,6 +1806,93 @@ class VaultManager:
                 return True
         return False
 
+    def _write_document(self, cursor: sqlite3.Cursor, url: str,
+                        chunks: list[Chunk], meta: dict[str, Any],
+                        hashes: list[str],
+                        vec_by_hash: dict[str, bytes] | None = None,
+                        ) -> tuple[int, list[tuple[int, str, str]]]:
+        """Insert the documents row + per-chunk rows in the caller's tx.
+
+        The single writer shared by `index_document` (sequential) and
+        `ingest_chunks_parallel` (parallel) — output parity between the two
+        paths is a hard requirement, so the SQL lives in exactly one place:
+        WORM version allocation, the documents insert, content-addressed
+        chunks_ca, the cross-URL chunk_urls ledger, and chunks_fts.
+        `hashes` are the chunks' content hashes, aligned by position.
+
+        When `vec_by_hash` is given (parallel path: vectors precomputed
+        outside the transaction), chunk_vectors rows are written in the
+        same pass and the returned embed-job list is empty. When it is
+        None (sequential path), embed jobs (rowid, hash, text) are
+        returned so the caller can embed after inserting — the
+        _embed_chunk_batch CA-cache write happens on this same cursor.
+        Returns (version, embed_jobs).
+        """
+        domain = urlparse(url).netloc
+        content_hash = hashlib.blake2b(
+            "\n".join(c.text for c in chunks).encode("utf-8"),
+            digest_size=32,
+        ).hexdigest()
+        cursor.execute(
+            "SELECT COALESCE(MAX(version), 0) FROM documents WHERE url = ?",
+            (url,),
+        )
+        version = cursor.fetchone()[0] + 1
+        cursor.execute("""
+            INSERT INTO documents (
+                url, domain, file_name, content_type, fetched_at,
+                parser_used, quality_score, total_chunks, metadata_json,
+                version, content_hash
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            url,
+            domain,
+            meta.get('file_name', ''),
+            meta.get('content_type', ''),
+            time.time(),
+            meta.get('parser_used') or meta.get('parser', 'unknown'),
+            meta.get('quality_score', 0.0),
+            len(chunks),
+            json.dumps(meta),
+            version,
+            content_hash,
+        ))
+        embed_jobs: list[tuple[int, str, str]] = []
+        vec_rows: list[tuple[int, str, bytes]] = []
+        for chunk, c_hash in zip(chunks, hashes, strict=True):
+            text = chunk.text
+            header = chunk.metadata.get('header_path', 'Root')
+            # Canonical dedup entry (INSERT OR IGNORE = first-write wins).
+            cursor.execute("""
+                INSERT OR IGNORE INTO chunks_ca (
+                    chunk_hash, text, url, header_path, metadata_json, first_seen
+                ) VALUES (?, ?, ?, ?, ?, ?)
+            """, (c_hash, text, url, header, json.dumps(chunk.metadata), time.time()))
+            # Cross-URL occurrence ledger (chrome detection at recall).
+            cursor.execute(
+                "INSERT OR IGNORE INTO chunk_urls (chunk_hash, url) VALUES (?, ?)",
+                (c_hash, url),
+            )
+            cursor.execute("""
+                INSERT INTO chunks_fts (url, header_path, text, metadata_json)
+                VALUES (?, ?, ?, ?)
+            """, (url, header, text, json.dumps(chunk.metadata)))
+            rowid = cursor.lastrowid
+            if vec_by_hash is None:
+                if rowid is not None:
+                    embed_jobs.append((rowid, c_hash, text))
+            elif rowid is not None:
+                vec = vec_by_hash.get(c_hash)
+                if vec:
+                    vec_rows.append((rowid, url, vec))
+        if vec_rows:
+            cursor.executemany(
+                "INSERT OR REPLACE INTO chunk_vectors "
+                "(chunk_rowid, url, vector) VALUES (?, ?, ?)",
+                vec_rows,
+            )
+        return version, embed_jobs
+
     def index_document(self, url: str, chunks: list[Chunk], meta: dict[str, Any]) -> None:
         """Insert/update document and chunks in SQLite FTS.
 
@@ -1657,76 +1905,23 @@ class VaultManager:
             return
 
         embed_ok = self.config.get('embeddings.enabled', True)
-        domain = urlparse(url).netloc
 
         with self._db() as (_conn, cursor):
             # Optional near-duplicate filter (indexer.near_dedup) runs inside
             # the same transaction so skipped chunks never half-persist; the
             # kept chunks' simhash rows persist in this transaction too.
             chunks = self._drop_near_dupes(cursor, url, chunks)
-            content_hash = hashlib.blake2b(
-                "\n".join(c.text for c in chunks).encode("utf-8"),
-                digest_size=32,
-            ).hexdigest()
+            hashes = [
+                hashlib.blake2b(c.text.encode("utf-8"), digest_size=32).hexdigest()
+                for c in chunks
+            ]
+            version, embed_jobs = self._write_document(
+                cursor, url, chunks, meta, hashes)
+            if not embed_ok:
+                embed_jobs = []
 
-            # WORM: determine the next version for this URL (never overwrite).
-            cursor.execute(
-                "SELECT COALESCE(MAX(version), 0) FROM documents WHERE url = ?",
-                (url,),
-            )
-            version = cursor.fetchone()[0] + 1
-
-            # Insert document metadata (append-only; UNIQUE(url, version)).
-            cursor.execute("""
-                INSERT INTO documents (
-                    url, domain, file_name, content_type, fetched_at,
-                    parser_used, quality_score, total_chunks, metadata_json,
-                    version, content_hash
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (
-                url,
-                domain,
-                meta.get('file_name', ''),
-                meta.get('content_type', ''),
-                time.time(),
-                meta.get('parser_used') or meta.get('parser', 'unknown'),
-                meta.get('quality_score', 0.0),
-                len(chunks),
-                json.dumps(meta),
-                version,
-                content_hash,
-            ))
-
-            # Insert chunks into FTS + content-addressable dedup. The CA-vector
-            # lookup runs on the SAME connection (no nested pool acquires).
-            embed_jobs: list[tuple[int, str, str]] = []  # (rowid, c_hash, text)
-            for chunk in chunks:
-                text = chunk.text
-                header = chunk.metadata.get('header_path', 'Root')
-                c_hash = hashlib.blake2b(text.encode("utf-8"),
-                                         digest_size=32).hexdigest()
-
-                # Canonical dedup entry (INSERT OR IGNORE = first-write wins).
-                cursor.execute("""
-                    INSERT OR IGNORE INTO chunks_ca (
-                        chunk_hash, text, url, header_path, metadata_json, first_seen
-                    ) VALUES (?, ?, ?, ?, ?, ?)
-                """, (c_hash, text, url, header, json.dumps(chunk.metadata), time.time()))
-
-                # Cross-URL occurrence ledger (chrome detection at recall).
-                cursor.execute(
-                    "INSERT OR IGNORE INTO chunk_urls (chunk_hash, url) VALUES (?, ?)",
-                    (c_hash, url),
-                )
-
-                cursor.execute("""
-                    INSERT INTO chunks_fts (url, header_path, text, metadata_json)
-                    VALUES (?, ?, ?, ?)
-                """, (url, header, text, json.dumps(chunk.metadata)))
-                rowid = cursor.lastrowid
-
-                if embed_ok and rowid is not None:
-                    embed_jobs.append((rowid, c_hash, text))
+            # Chunk rows were written by _write_document above; the CA-vector
+            # lookup below runs on the SAME connection (no nested pool acquires).
 
             # Batch-embed the whole document (one model call over many chunks),
             # then write vectors keyed by their FTS rowid. Dedup-aware and
@@ -1755,6 +1950,30 @@ class VaultManager:
                           chunks=len(chunks))
         logger.info(f"Indexed {len(chunks)} chunks for {url} (v{version})")
 
+    def _ca_lookup(self, cursor: sqlite3.Cursor, hashes: list[str],
+                   embed_fp: str, expected: int) -> dict[str, bytes]:
+        """Batch content-addressed vector cache lookup, sliced to SQLite's
+        bound-variable limit so a huge document degrades to more lookups
+        instead of a raised query (a silent failure here used to look like
+        "no cache" and re-embed everything). Shared by the sequential
+        embed path and the parallel pipeline's pre-pass."""
+        cached: dict[str, bytes] = {}
+        for i in range(0, len(hashes), _MAX_SQL_VARIABLES):
+            slice_h = hashes[i:i + _MAX_SQL_VARIABLES]
+            ph = ",".join("?" * len(slice_h))
+            try:
+                cursor.execute(
+                    f"SELECT chunk_hash, vector FROM chunk_vectors_ca "  # nosec B608
+                    f"WHERE chunk_hash IN ({ph}) AND embed_fp = ?",
+                    (*slice_h, embed_fp),
+                )
+                for ch, vec in cursor.fetchall():
+                    if vec is not None and len(vec) == expected:
+                        cached[ch] = vec
+            except Exception as e:
+                logger.debug(f"CA batch cache lookup failed: {e}")
+        return cached
+
     def _embed_chunk_batch(self, cursor: sqlite3.Cursor,
                            items: list[tuple[str, str]]) -> dict[str, bytes]:
         """Embed many (c_hash, text) items in a single model call, reusing
@@ -1771,27 +1990,9 @@ class VaultManager:
         expected = self.embeddings.dim * self.embeddings.bytes_per_dim
         result: dict[str, bytes] = {}
 
-        # 1. Batch content-addressed cache lookup for every hash at once,
-        #    sliced to SQLite's bound-variable limit so a huge document
-        #    degrades to more lookups instead of a raised query (a silent
-        #    failure here used to look like "no cache" and re-embed all).
-        cached: dict[str, bytes] = {}
-        hashes = [h for h, _t in items]
-        if hashes:
-            for i in range(0, len(hashes), _MAX_SQL_VARIABLES):
-                slice_h = hashes[i:i + _MAX_SQL_VARIABLES]
-                ph = ",".join("?" * len(slice_h))
-                try:
-                    cursor.execute(
-                        f"SELECT chunk_hash, vector FROM chunk_vectors_ca "  # nosec B608
-                        f"WHERE chunk_hash IN ({ph}) AND embed_fp = ?",
-                        (*slice_h, embed_fp),
-                    )
-                    for ch, vec in cursor.fetchall():
-                        if vec is not None and len(vec) == expected:
-                            cached[ch] = vec
-                except Exception as e:
-                    logger.debug(f"CA batch cache lookup failed: {e}")
+        # 1. Batch content-addressed cache lookup for every hash at once.
+        cached = self._ca_lookup(cursor, [h for h, _t in items],
+                                 embed_fp, expected)
 
         pending: list[tuple[str, str]] = []
         for c_hash, text in items:
@@ -1954,12 +2155,30 @@ class VaultManager:
         if not self.config.get('indexer.enable_fts', True):
             return 0
         with self._db() as (_conn, cursor):
+            def _mark_done() -> None:
+                cursor.execute(
+                    "INSERT OR REPLACE INTO vault_meta (key, value) "
+                    "VALUES ('chunk_urls_backfilled', '1')")
+
+            # Completion stamp FIRST: the count comparison below can never
+            # short-circuit on a vault with duplicate chunks (distinct
+            # (hash, url) pairs < FTS rows forever), which used to rescan
+            # the entire FTS table on every open. The stamp is proof the
+            # one-off scan already ran; new ingest maintains the ledger.
+            cursor.execute(
+                "SELECT value FROM vault_meta "
+                "WHERE key = 'chunk_urls_backfilled'")
+            if cursor.fetchone():
+                return 0
             cursor.execute("SELECT COUNT(*) FROM chunks_fts")
             fts_count = cursor.fetchone()[0]
             if fts_count == 0:
+                # Deliberately unstamped: an empty vault may later gain
+                # pre-ledger rows that still need the one-off scan.
                 return 0
             cursor.execute("SELECT COUNT(*) FROM chunk_urls")
             if cursor.fetchone()[0] >= fts_count:
+                _mark_done()
                 return 0  # already populated (or over-counted); nothing to do
             logger.info(
                 "Backfilling cross-URL chunk ledger for %d chunk(s) (one-off).",
@@ -1982,6 +2201,7 @@ class VaultManager:
                     )
                     inserted += cursor.rowcount
                 _conn.commit()
+            _mark_done()
         if inserted:
             logger.info("Recorded %d cross-URL chunk occurrence(s).", inserted)
         return inserted
@@ -2117,6 +2337,14 @@ class VaultManager:
         keyword-backed, so probing them would report a misleading all-medium
         distribution even when real topical queries spread normally.
         """
+        # Probing via hybrid search would force the lazy dense model to load
+        # for a mere diagnostic. When dense mode is configured but the model
+        # has not been loaded/attempted yet, skip the probe (all-zero counts
+        # render as "no probe" in stats) instead of taxing every stats run.
+        eng = self.embeddings
+        if (getattr(eng, "mode", None) == "dense"
+                and not getattr(eng, "_dense_attempted", True)):
+            return {"high": 0, "medium": 0, "low": 0}
         with self._db() as (_conn, cursor):
             rows = cursor.execute(
                 "SELECT header_path FROM chunks_ca "
@@ -2149,7 +2377,7 @@ class VaultManager:
                     counts.get(chunk.metadata.get("confidence", "low"), 0) + 1
         return counts
 
-    def migrate_page_size(self, target: int | None = None) -> bool:
+    def migrate_page_size(self, target: int | None = None) -> str:
         """Rewrite the vault DB at a different SQLite page size via `VACUUM INTO`.
 
         SQLite only honors `PRAGMA page_size` while a database file is still
@@ -2157,21 +2385,22 @@ class VaultManager:
         size (typically 4096). This rebuilds the file at `target` bytes per
         page without touching live connections, preserving all data.
 
-        Returns True if the vault was rewritten, False if it was already at the
-        target size (or the rewrite failed).
+        Returns "migrated" if the vault was rewritten, "already" if it was
+        already at the target size, or "failed" if the rewrite failed. The
+        three outcomes used to collapse into True/False, which made the CLI
+        report failures as "already at target".
         """
         target = int(target or self.page_size)
         with self._db() as (_conn, cursor):
             current = cursor.execute("PRAGMA page_size").fetchone()[0]
         if current == target:
-            return False
+            return "already"
 
         tmp_path = f"{self.db_path}.ps{target}"
         # SQLite's VACUUM INTO refuses to overwrite an existing file, so clear
         # any stale temp from a previous failed attempt before retrying.
         with suppress(FileNotFoundError):
             os.remove(tmp_path)
-        ok = False
         try:
             # A dedicated connection outside the pool so WAL is quiet.
             conn = sqlite3.connect(self.db_path, timeout=DB_TIMEOUT)
@@ -2192,13 +2421,12 @@ class VaultManager:
                 )
                 with suppress(FileNotFoundError):
                     os.remove(tmp_path)
-                return False
-            ok = True
+                return "failed"
         except Exception as e:
             logger.error(f"migrate_page_size failed: {e}")
             with suppress(FileNotFoundError):
                 os.remove(tmp_path)
-            return False
+            return "failed"
 
         # Swap the rebuilt file into place and refresh the pool.
         self._pool.close_all()
@@ -2208,7 +2436,7 @@ class VaultManager:
                 os.remove(self.db_path + suffix)
         self._pool = ConnectionPool(self.db_path, CONNECTION_POOL_SIZE, self.page_size)
         logger.info(f"Vault page size migrated {current} -> {target} bytes.")
-        return ok
+        return "migrated"
 
     def ingest_chunks_parallel(self, url: str, chunks: list[Chunk],
                                meta: dict[str, Any]) -> None:
@@ -2250,20 +2478,7 @@ class VaultManager:
         cached: dict[str, bytes] = {}
         if embed_ok:
             with self._db() as (_conn, cursor):
-                for i in range(0, len(c_hashes), _MAX_SQL_VARIABLES):
-                    slice_h = c_hashes[i:i + _MAX_SQL_VARIABLES]
-                    ph = ",".join("?" * len(slice_h))
-                    try:
-                        cursor.execute(
-                            f"SELECT chunk_hash, vector FROM chunk_vectors_ca "  # nosec B608
-                            f"WHERE chunk_hash IN ({ph}) AND embed_fp = ?",
-                            (*slice_h, embed_fp),
-                        )
-                        for ch, vec in cursor.fetchall():
-                            if vec is not None and len(vec) == expected:
-                                cached[ch] = vec
-                    except Exception as e:
-                        logger.debug(f"CA batch cache lookup failed: {e}")
+                cached = self._ca_lookup(cursor, c_hashes, embed_fp, expected)
         pending_idx = [i for i, h in enumerate(c_hashes) if h not in cached]
 
         batch_size = max(1, int(self.config.get('embeddings.batch_size', 16) or 0) or 16)
@@ -2351,58 +2566,11 @@ class VaultManager:
         # Single writer thread commits the whole batch (dedup + vectors +
         # simhash + CA cache) in ONE transaction.
         with self._db() as (_conn, cursor):
-            domain = urlparse(url).netloc
-            content_hash = hashlib.blake2b(
-                "\n".join(c.text for c in chunks).encode("utf-8"),
-                digest_size=32,
-            ).hexdigest()
-            cursor.execute(
-                "SELECT COALESCE(MAX(version), 0) FROM documents WHERE url = ?",
-                (url,),
-            )
-            version = cursor.fetchone()[0] + 1
-            cursor.execute("""
-                INSERT INTO documents (
-                    url, domain, file_name, content_type, fetched_at,
-                    parser_used, quality_score, total_chunks, metadata_json,
-                    version, content_hash
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (
-                url, domain, meta.get('file_name', ''),
-                meta.get('content_type', ''), time.time(),
-                meta.get('parser_used') or meta.get('parser', 'unknown'),
-                meta.get('quality_score', 0.0), len(chunks),
-                json.dumps(meta), version, content_hash,
-            ))
-            vec_rows: list[tuple[int, str, bytes]] = []
-            for idx, chunk in enumerate(chunks):
-                text = chunk.text
-                c_hash = c_hashes[idx]
-                cursor.execute("""
-                    INSERT OR IGNORE INTO chunks_ca (
-                        chunk_hash, text, url, header_path, metadata_json, first_seen
-                    ) VALUES (?, ?, ?, ?, ?, ?)
-                """, (c_hash, text, url, chunk.metadata.get('header_path', 'Root'),
-                      json.dumps(chunk.metadata), time.time()))
-                cursor.execute(
-                    "INSERT OR IGNORE INTO chunk_urls (chunk_hash, url) VALUES (?, ?)",
-                    (c_hash, url),
-                )
-                cursor.execute("""
-                    INSERT INTO chunks_fts (url, header_path, text, metadata_json)
-                    VALUES (?, ?, ?, ?)
-                """, (url, chunk.metadata.get('header_path', 'Root'), text,
-                      json.dumps(chunk.metadata)))
-                rowid = cursor.lastrowid
-                vec = cached.get(c_hash) or embedded.get(c_hash)
-                if vec and rowid is not None:
-                    vec_rows.append((rowid, url, vec))
-            if vec_rows:
-                cursor.executemany(
-                    "INSERT OR REPLACE INTO chunk_vectors "
-                    "(chunk_rowid, url, vector) VALUES (?, ?, ?)",
-                    vec_rows,
-                )
+            vec_by_hash: dict[str, bytes] = {
+                h: v for h in c_hashes
+                if (v := (cached.get(h) or embedded.get(h)))}
+            version, _jobs = self._write_document(
+                cursor, url, chunks, meta, c_hashes, vec_by_hash)
             self._record_simhashes(cursor, url, chunks)
             if embedded:
                 cursor.executemany(
@@ -2598,7 +2766,7 @@ class VaultManager:
             # Same site-chrome demotion as the hybrid path: an FTS-only query
             # over a template-heavy site returns the nav menu verbatim, and it
             # must not outrank the page body just because it repeats more often.
-            content, chrome = self._split_chrome(cursor, results, limit)
+            content, chrome = self._split_chrome(cursor, results)
 
         return (content + chrome) if content else results
 
@@ -2615,6 +2783,38 @@ class VaultManager:
             return
         texts = list({c.text for c in chunks})
         try:
+            # Fast path: when the chunk_urls ledger backfill has stamped
+            # completion, corroboration counts are an indexed (hash, url)
+            # PK-prefix lookup instead of an FTS table scan per recall.
+            # An unstamped (legacy, not-yet-healed) ledger falls through to
+            # the exact FTS scan below, since read-only opens skip backfill.
+            try:
+                stamped = cursor.execute(
+                    "SELECT value FROM vault_meta "
+                    "WHERE key = 'chunk_urls_backfilled'").fetchone()
+            except sqlite3.OperationalError:
+                stamped = None
+            if stamped:
+                by_hash: dict[str, int] = {}
+                hashes = [hashlib.blake2b(t.encode("utf-8"),
+                                          digest_size=32).hexdigest()
+                          for t in texts]
+                for i in range(0, len(hashes), _MAX_SQL_VARIABLES):
+                    slice_h = hashes[i:i + _MAX_SQL_VARIABLES]
+                    ph = ",".join("?" * len(slice_h))
+                    cursor.execute(
+                        f"SELECT chunk_hash, COUNT(DISTINCT url) FROM chunk_urls "  # nosec B608
+                        f"WHERE chunk_hash IN ({ph}) GROUP BY chunk_hash",
+                        slice_h,
+                    )
+                    by_hash.update(dict(cursor.fetchall()))
+                for c in chunks:
+                    h = hashlib.blake2b(c.text.encode("utf-8"),
+                                        digest_size=32).hexdigest()
+                    n = by_hash.get(h)
+                    if n:
+                        c.metadata['corroborated'] = n
+                return
             for i in range(0, len(texts), _MAX_SQL_VARIABLES):
                 slice_t = texts[i:i + _MAX_SQL_VARIABLES]
                 ph = ",".join("?" * len(slice_t))
@@ -2856,8 +3056,7 @@ class VaultManager:
             return {}
         return out
 
-    def _split_chrome(self, cursor: sqlite3.Cursor, chunks: list[Chunk],
-                      limit: int) -> tuple[list[Chunk], list[Chunk]]:
+    def _split_chrome(self, cursor: sqlite3.Cursor, chunks: list[Chunk]) -> tuple[list[Chunk], list[Chunk]]:
         """Split a recalled set into (content, chrome), preserving order.
 
         A chunk is chrome when the same text was stored under at least
@@ -2922,12 +3121,17 @@ class VaultManager:
             # semantic content the embedding model can match: run the vector
             # scan alone instead of returning [] (A6).
             fts_rows: list[tuple[int, str]] = []
+            # Rowids from the strict AND query (before any OR rescue): the
+            # absolute keyword signal answer-first gates key on, since OR
+            # hits are only topical, not all-term matches.
+            and_rids: set[int] = set()
             row_by_id: dict[int, tuple[str, str, str, dict[str, Any]]] = {}
             if fts_match:
                 sql = f"SELECT rowid, url, header_path, text, metadata_json FROM chunks_fts WHERE {fts_where} ORDER BY rank LIMIT ?"  # nosec B608
                 cursor.execute(sql, (*fts_params, fts_pool))
                 full_rows = cursor.fetchall()
                 fts_rows = [(rid, url) for rid, url, _hp, _text, _mj in full_rows]
+                and_rids = {rid for rid, _u in fts_rows}
                 # Metadata is parsed ONCE here and shared by the fast path and
                 # the fused result assembly (it used to be json.loads'd twice).
                 row_by_id = {rid: (url, hp, text, json.loads(mj))
@@ -2996,6 +3200,7 @@ class VaultManager:
                     meta['chunk_id'] = rid
                     meta['retrieval'] = 'fts_fast'
                     meta['keyword_hit'] = True
+                    meta['and_hit'] = True
                     meta['hybrid_score'] = None
                     # Confidence band is deliberately 'medium', not 'high':
                     # the vector scan was skipped, so semantic closeness is
@@ -3006,7 +3211,7 @@ class VaultManager:
                     results.append(Chunk(text=text, metadata=meta))
                 # Template chrome outranks nothing on merit — demote it before
                 # returning (see _split_chrome).
-                content, chrome = self._split_chrome(cursor, results, limit)
+                content, chrome = self._split_chrome(cursor, results)
                 merged_hits = (content + chrome)[:max(limit, 0)] if content else results
                 self._stamp_corroboration(cursor, merged_hits)
                 return merged_hits
@@ -3034,13 +3239,19 @@ class VaultManager:
                 if distinct >= 2:
                     or_match = self._fts_query(query, op="OR")
                     if or_match:
-                        cursor.execute("""
+                        # The domain filter must apply here too: the AND
+                        # query above is domain-scoped, and an unscoped OR
+                        # rescue leaked off-domain rows into the fused set.
+                        or_params: list[Any] = [or_match]
+                        if domain:
+                            or_params.append(f'%{domain}%')
+                        cursor.execute(f"""
                             SELECT rowid, url, header_path, text, metadata_json
                             FROM chunks_fts
-                            WHERE chunks_fts MATCH ?
+                            WHERE {fts_where}
                             ORDER BY rank
                             LIMIT ?
-                        """, (or_match, fts_pool))
+                        """, (*or_params, fts_pool))  # nosec B608
                         or_rows = cursor.fetchall()
                         if or_rows:
                             fts_rows = [(rid, url) for rid, url, _hp, _t, _m in or_rows]
@@ -3172,6 +3383,7 @@ class VaultManager:
                     url, _hp, text, meta = row
                     meta['hybrid_score'] = rrf.get(rid, 0.0)
                     meta['keyword_hit'] = rid in fts_rids
+                    meta['and_hit'] = rid in and_rids
                     meta['confidence'] = conf_by_rid.get(rid, "low")
                     meta['source_url'] = url
                     meta['chunk_id'] = rid
@@ -3184,14 +3396,15 @@ class VaultManager:
             # Demote template chrome to the tail (never delete it — it stays
             # verifiable). Applied AFTER reranking so a cross-encoder cannot
             # promote a nav menu back above the page's actual content.
-            content, chrome = self._split_chrome(cursor, results, limit)
+            content, chrome = self._split_chrome(cursor, results)
             return content + chrome if content else results
 
     def document_exists(self, url: str, ttl_seconds: int) -> bool:
         """Check if a document is in the vault and not expired."""
         with self._db() as (_conn, cursor):
             cursor.execute(
-                "SELECT fetched_at FROM documents WHERE url = ?",
+                "SELECT fetched_at FROM documents WHERE url = ? "
+                "ORDER BY fetched_at DESC LIMIT 1",
                 (url,)
             )
             row = cursor.fetchone()
@@ -3231,6 +3444,31 @@ class VaultManager:
 _LIVE_FETCHERS: weakref.WeakSet[NetworkFetcher] = weakref.WeakSet()
 
 
+def _pdf_sniff(data: bytes) -> tuple[bool, bool]:
+    """(is_pdf, has_eof) for a fetched body: `%PDF` magic within the first
+    1,024 bytes (the spec permits leading junk), `%%EOF` in the last
+    2,048. Completeness = EOF-terminated stream (never Content-Length,
+    which aiohttp has already decompressed past)."""
+    if not data or b"%PDF" not in data[:1024]:
+        return False, False
+    return True, b"%%EOF" in data[-2048:]
+
+
+async def _read_body_capped(content: Any, cap: int) -> bytes | None:
+    """Stream a response body to EOF under a hard cap (None past the cap).
+
+    aiohttp's `StreamReader.read(n)` with n>0 returns only the first
+    buffered chunk — using it for whole-body reads silently truncates
+    slow-drip bodies (the PDF-collapse root cause). Consuming the
+    iterator to EOF is the completeness proof."""
+    buf = bytearray()
+    async for chunk in content.iter_chunked(65536):
+        buf.extend(chunk)
+        if len(buf) > cap:
+            return None
+    return bytes(buf)
+
+
 class NetworkFetcher:
     """Executes explicit strategy chain with pre-flight check."""
 
@@ -3253,14 +3491,34 @@ class NetworkFetcher:
         # ALWAYS the first candidate — `urls` only appends to it, never
         # replaces it, so an existing single-endpoint config keeps working.
         extra = str(config.get('solver.urls', '') or '')
-        self._solver_urls: list[str] = [str(self._solver_url)]
-        for extra_url in re.split(r'[,\s]+', extra):
-            candidate = extra_url.strip()
-            if candidate and candidate not in self._solver_urls:
+        self._solver_urls: list[str] = []
+        for candidate in [str(self._solver_url),
+                          *[s.strip() for s in re.split(r'[,\s]+', extra)]]:
+            if not candidate:
+                continue
+            # Solver payloads carry the auth cookie string: only ever POST
+            # them to http(s) endpoints. A misconfigured non-HTTP entry is
+            # ignored loudly instead of receiving credentials.
+            _p = urlparse(candidate)
+            if _p.scheme.lower() not in ("http", "https") or not _p.netloc:
+                logger.warning(
+                    f"Ignoring solver endpoint {candidate!r}: not an "
+                    "http(s) URL.")
+                continue
+            if candidate not in self._solver_urls:
                 self._solver_urls.append(candidate)
         # Reuse one browser session for the whole run (see _ensure_solver_session).
         self._solver_reuse = bool(config.get('solver.session_reuse', True))
         self._solver_session: str | None = None
+        # Creation lock for the reused session (per running loop, recreated
+        # when the loop changes): concurrent first-solves otherwise race.
+        self._solver_create_lock: asyncio.Lock | None = None
+        self._solver_create_loop: asyncio.AbstractEventLoop | None = None
+        # Serializes request.get on the shared browser session: concurrent
+        # navigations in one session can return another URL's body.
+        self._solver_io_lock: asyncio.Lock | None = None
+        self._solver_io_loop: asyncio.AbstractEventLoop | None = None
+        self._curl_warned = False
         self._user_agent = config.get('general.user_agent', 'HoardCore/5.0')
         self._timeout = config.get('general.timeout_seconds', 30)
         self._enable_preflight = config.get('network.enable_preflight', True)
@@ -3270,6 +3528,15 @@ class NetworkFetcher:
         # here must match DEFAULT_CONFIG — a direct-constructed fetcher used to
         # silently disable the guard that the config default enables.)
         self._ssrf_protected = bool(config.get('network.ssrf_protection', True))
+        # Hard cap on any single response body (network.max_body_bytes):
+        # without it a hostile/broken server can OOM the process with an
+        # unbounded body. Non-positive/malformed config falls back to 20 MB.
+        try:
+            self._max_body_bytes = int(config.get('network.max_body_bytes', 20000000))
+        except (TypeError, ValueError):
+            self._max_body_bytes = 20000000
+        if self._max_body_bytes <= 0:
+            self._max_body_bytes = 20000000
         # Shared aiohttp session (one per running event loop): pooled keep-alive
         # connections and the DNS cache survive across fetches instead of every
         # URL paying its own TLS handshake (a 500-URL crawl used to open 500).
@@ -3357,6 +3624,51 @@ class NetworkFetcher:
         except (OverflowError, ValueError):
             return False
         return all(NetworkFetcher._is_public_ip(str(info[4][0])) for info in infos)
+
+    @staticmethod
+    async def _fetch_validated_text(url: str, user_agent: str, timeout_s: int,
+                                    max_bytes: int, validate: bool = True) -> str | None:
+        """Fetch a small text body following redirects MANUALLY, validating
+        every hop (mirror of `_fetch_aiohttp`). Returns the decoded text on
+        HTTP 200, None otherwise. Used by the crawler legs (robots.txt,
+        sitemaps), which previously followed redirects with aiohttp defaults
+        and validated only the initial URL — a public -> internal 302 leaked
+        the internal body into the crawl. The body is capped at `max_bytes`.
+        """
+        current = url
+        for _ in range(6):
+            if validate and not NetworkFetcher.validate_url_target(current):
+                logger.warning(f"SSRF guard refused fetch hop: {current}")
+                return None
+            try:
+                async with aiohttp.ClientSession() as session, session.get(
+                    current, timeout=ClientTimeout(total=timeout_s),
+                    headers={"User-Agent": user_agent}, allow_redirects=False,
+                ) as resp:
+                    if resp.status in (301, 302, 303, 307, 308):
+                        location = resp.headers.get('Location')
+                        if not location:
+                            return None
+                        try:
+                            current = str(resp.url.join(URL(location)))
+                        except ValueError:
+                            return None
+                        continue
+                    if resp.status != 200:
+                        return None
+                    body = await _read_body_capped(resp.content, max_bytes)
+                    if body is None:
+                        logger.warning(
+                            f"Response body exceeds {max_bytes} bytes at "
+                            f"{current}; refusing.")
+                        return None
+                    return body.decode(getattr(resp, "charset", None) or "utf-8",
+                                       errors="ignore")
+            except Exception as e:
+                logger.warning(f"Validated fetch failed ({current}): {e}")
+                return None
+        logger.warning(f"Validated fetch: redirect limit exceeded at {url}")
+        return None
 
     def _parse_cookies(self) -> dict[str, str]:
         cookies = {}
@@ -3458,12 +3770,18 @@ class NetworkFetcher:
         try:
             session = self._shared_session()
             current = url
+            original_host = urlparse(url).hostname
             for _ in range(6):  # initial request + up to 5 redirect hops
                 if self._ssrf_protected and not self.validate_url_target(current):
                     logger.warning(f"aiohttp: SSRF guard refused target {current}")
                     return None, None, 'text/html', 403
+                # Auth cookies are scoped to the original host: an open
+                # redirect must not leak cookie_string to a third-party host.
+                hop_cookies = (cookies if urlparse(current).hostname == original_host
+                               else {})
                 async with session.get(
-                    current, cookies=cookies, timeout=timeout, allow_redirects=False
+                    current, cookies=hop_cookies, timeout=timeout,
+                    allow_redirects=False
                 ) as resp:
                     if resp.status in (301, 302, 303, 307, 308):
                         location = resp.headers.get('Location')
@@ -3476,10 +3794,23 @@ class NetworkFetcher:
                         continue
                     content_type = resp.headers.get('Content-Type', 'text/plain').split(';')[0].strip()
                     if resp.status == 200:
+                        body = await _read_body_capped(
+                            resp.content, self._max_body_bytes)
+                        if body is None:
+                            logger.warning(
+                                f"aiohttp: body exceeds max_body_bytes "
+                                f"({self._max_body_bytes}); refusing.")
+                            return None, None, content_type, 413
+                        _is_pdf, _has_eof = _pdf_sniff(body)
+                        if _is_pdf:
+                            # PDF bytes are binary whatever the declared
+                            # type says — never irreversibly text-decode.
+                            return None, body, 'application/pdf', resp.status
                         if 'text' in content_type:
-                            return await resp.text(), None, content_type, resp.status
-                        else:
-                            return None, await resp.read(), content_type, resp.status
+                            return (body.decode(getattr(resp, "charset", None) or "utf-8",
+                                                errors="ignore"),
+                                    None, content_type, resp.status)
+                        return None, body, content_type, resp.status
                     elif resp.status == 403:
                         logger.warning("aiohttp: 403 Blocked.")
                         return None, None, content_type, resp.status
@@ -3492,64 +3823,104 @@ class NetworkFetcher:
             logger.debug(f"aiohttp failed: {e}")
             return None, None, '', None
 
-    async def _fetch_curl_cffi(self, url: str) -> tuple[str | None, bytes | None, str, int | None]:
+    async def _fetch_curl_cffi(self, url: str,
+                               cookies_override: dict[str, str] | None = None
+                               ) -> tuple[str | None, bytes | None, str, int | None]:
         """TLS-impersonating fetch leg, isolated in a subprocess.
 
         A native crash in curl_cffi is contained to the child and degrades to
-        the next leg instead of aborting the CLI process.
+        the next leg instead of aborting the CLI process. `cookies_override`
+        carries solver-earned clearance cookies (cookie bounce for binaries
+        the solver browser cannot return faithfully).
         """
         if not CURL_AVAILABLE:
+            if not self._curl_warned:
+                self._curl_warned = True
+                print("Warning: curl_cffi not found. Advanced TLS "
+                      "impersonation disabled.", file=sys.stderr)
             return None, None, '', None
-        payload = {
+        payload: dict[str, Any] = {
             "url": url,
-            "cookies": self._parse_cookies(),
+            "cookies": (cookies_override if cookies_override is not None
+                        else self._parse_cookies()),
             "headers": {'User-Agent': self._user_agent},
             "impersonate": "chrome120",
             "timeout": self._timeout,
+            "max_bytes": self._max_body_bytes,
         }
 
-        def _run() -> subprocess.CompletedProcess[str]:
-            return subprocess.run(  # nosec B603 - fixed interpreter/argv, no shell
-                [sys.executable, "-c", _CURL_CHILD],
-                input=json.dumps(payload), capture_output=True, text=True,
-                timeout=self._timeout + 10,
-            )
+        async def _once(current_url: str) -> dict[str, Any] | None:
+            payload["url"] = current_url
+            # Cookies scoped to the original host, as in the aiohttp leg.
+            if urlparse(current_url).hostname != urlparse(url).hostname:
+                payload["cookies"] = {}
 
-        try:
-            proc = await asyncio.to_thread(_run)
-        except Exception as e:
-            logger.warning(f"curl_cffi leg unavailable: {e}")
-            return None, None, '', None
-        if proc.returncode != 0:
-            logger.warning(
-                f"curl_cffi leg exited {proc.returncode} "
-                f"({proc.stderr.strip()[:120]}); falling through")
-            return None, None, '', None
-        try:
-            data = json.loads(proc.stdout or "{}")
-        except (TypeError, ValueError):
-            logger.warning("curl_cffi leg returned no JSON; falling through")
-            return None, None, '', None
-        if data.get("error"):
-            logger.debug(f"curl_cffi failed: {data['error']}")
-            return None, None, '', None
+            def _run() -> subprocess.CompletedProcess[str]:
+                return subprocess.run(  # nosec B603 - fixed interpreter/argv, no shell
+                    [sys.executable, "-c", _CURL_CHILD],
+                    input=json.dumps(payload), capture_output=True, text=True,
+                    timeout=self._timeout + 10,
+                )
 
-        final_url = str(data.get("final_url") or url)
-        if self._ssrf_protected and not self.validate_url_target(final_url):
-            logger.warning(f"curl_cffi: SSRF guard refused final URL {final_url}")
-            return None, None, 'text/html', 403
-        content_type = str(data.get("content_type") or 'text/plain')
-        status = int(data.get("status") or 0)
-        text = data.get("text")
-        binary = (base64.b64decode(data["binary_b64"])
-                  if data.get("binary_b64") else None)
-        if status == 200 and (text is not None or binary is not None):
-            return text, binary, content_type, status
-        if status == 403:
-            logger.warning("curl_cffi: 403 Blocked.")
-        elif status:
-            logger.warning(f"curl_cffi: Status {status}")
-        return None, None, content_type, status
+            try:
+                proc = await asyncio.to_thread(_run)
+            except Exception as e:
+                logger.warning(f"curl_cffi leg unavailable: {e}")
+                return None
+            if proc.returncode != 0:
+                logger.warning(
+                    f"curl_cffi leg exited {proc.returncode} "
+                    f"({proc.stderr.strip()[:120]}); falling through")
+                return None
+            try:
+                return json.loads(proc.stdout or "{}")
+            except (TypeError, ValueError):
+                logger.warning("curl_cffi leg returned no JSON; falling through")
+                return None
+
+        # Manual redirect following: every hop is SSRF-validated BEFORE the
+        # child fetches it (the child itself no longer follows redirects).
+        current = url
+        for _hop in range(6):
+            if self._ssrf_protected and not self.validate_url_target(current):
+                logger.warning(f"curl_cffi: SSRF guard refused hop {current}")
+                return None, None, 'text/html', 403
+            data = await _once(current)
+            if data is None:
+                return None, None, '', None
+            if data.get("error") == "BODY_TOO_LARGE":
+                logger.warning(
+                    f"curl_cffi: body exceeds max_body_bytes "
+                    f"({self._max_body_bytes}); refusing.")
+                return None, None, '', 413
+            if data.get("error"):
+                logger.debug(f"curl_cffi failed: {data['error']}")
+                return None, None, '', None
+            status = int(data.get("status") or 0)
+            location = data.get("location")
+            if status in (301, 302, 303, 307, 308) and location:
+                try:
+                    current = str(URL(current).join(URL(str(location))))
+                except ValueError:
+                    return None, None, '', status
+                continue
+            final_url = str(data.get("final_url") or current)
+            if self._ssrf_protected and not self.validate_url_target(final_url):
+                logger.warning(f"curl_cffi: SSRF guard refused final URL {final_url}")
+                return None, None, 'text/html', 403
+            content_type = str(data.get("content_type") or 'text/plain')
+            text = data.get("text")
+            binary = (base64.b64decode(data["binary_b64"])
+                      if data.get("binary_b64") else None)
+            if status == 200 and (text is not None or binary is not None):
+                return text, binary, content_type, status
+            if status == 403:
+                logger.warning("curl_cffi: 403 Blocked.")
+            elif status:
+                logger.warning(f"curl_cffi: Status {status}")
+            return None, None, content_type, status
+        logger.warning("curl_cffi: redirect limit exceeded")
+        return None, None, '', None
 
     async def _solver_cmd(self, payload: dict[str, Any],
                           timeout: ClientTimeout) -> dict[str, Any] | None:
@@ -3577,6 +3948,16 @@ class NetworkFetcher:
                 continue
         return None
 
+    def _solver_request_lock(self) -> asyncio.Lock:
+        """Per-event-loop lock serializing request.get on the shared
+        browser session (session reuse retained; concurrency is not)."""
+        loop = asyncio.get_running_loop()
+        if (self._solver_io_lock is None
+                or self._solver_io_loop is not loop):
+            self._solver_io_lock = asyncio.Lock()
+            self._solver_io_loop = loop
+        return self._solver_io_lock
+
     async def _ensure_solver_session(self) -> str | None:
         """Create (once) the browser session reused across a batch of solves.
 
@@ -3593,24 +3974,35 @@ class NetworkFetcher:
             return None
         if self._solver_session is not None:
             return self._solver_session or None
-        sid = f"hc{int(time.time())}"
-        timeout = ClientTimeout(total=self._solver_timeout + 10)
-        data = await self._solver_cmd(
-            {"cmd": "sessions.create", "session": sid,
-             "maxTimeout": self._solver_timeout * 1000},
-            timeout,
-        )
-        if data and data.get("status") == "ok":
-            self._solver_session = sid
-            logger.info(f"FlareSolverr: reusing browser session {sid!r} for "
-                        "this run (challenge solved once).")
-        else:
-            # Stateless fallback: every solve pays the full challenge again, but
-            # the fetch still works.
-            self._solver_session = ""
-            logger.info("FlareSolverr: session reuse unavailable; solving "
-                        "statelessly (slower on challenge-protected sites).")
-        return self._solver_session or None
+        # Locked creation (per running loop, double-checked inside):
+        # concurrent first-solves (parallel crawl workers) otherwise race
+        # to create two sessions and lose one update.
+        loop = asyncio.get_running_loop()
+        if (self._solver_create_lock is None
+                or self._solver_create_loop is not loop):
+            self._solver_create_lock = asyncio.Lock()
+            self._solver_create_loop = loop
+        async with self._solver_create_lock:
+            if self._solver_session is not None:
+                return self._solver_session or None
+            sid = f"hc{int(time.time())}"
+            timeout = ClientTimeout(total=self._solver_timeout + 10)
+            data = await self._solver_cmd(
+                {"cmd": "sessions.create", "session": sid,
+                 "maxTimeout": self._solver_timeout * 1000},
+                timeout,
+            )
+            if data and data.get("status") == "ok":
+                self._solver_session = sid
+                logger.info(f"FlareSolverr: reusing browser session {sid!r} for "
+                            "this run (challenge solved once).")
+            else:
+                # Stateless fallback: every solve pays the full challenge
+                # again, but the fetch still works.
+                self._solver_session = ""
+                logger.info("FlareSolverr: session reuse unavailable; solving "
+                            "statelessly (slower on challenge-protected sites).")
+            return self._solver_session or None
 
     async def close_solver_session(self) -> None:
         """Destroy the reused browser session, if one was created."""
@@ -3649,7 +4041,8 @@ class NetworkFetcher:
 
         try:
             timeout = ClientTimeout(total=self._solver_timeout + 10)
-            data = await self._solver_cmd(payload, timeout)
+            async with self._solver_request_lock():
+                data = await self._solver_cmd(payload, timeout)
             if data is None:
                 return None, None, '', None
             if data.get("status") != "ok":
@@ -3662,7 +4055,8 @@ class NetworkFetcher:
                                    "statelessly and dropping the session.")
                     self._solver_session = None
                     stateless = {k: v for k, v in payload.items() if k != "session"}
-                    data = await self._solver_cmd(stateless, timeout)
+                    async with self._solver_request_lock():
+                        data = await self._solver_cmd(stateless, timeout)
                     if data is None or data.get("status") != "ok":
                         return None, None, '', None
                 else:
@@ -3676,17 +4070,63 @@ class NetworkFetcher:
             if solution.get("status") == 200:
                 # FlareSolverr reports the post-redirect final URL; refuse
                 # a chain that landed on an internal address (C1).
+                # Residual risk (documented): hops INSIDE the solver's
+                # browser cannot be pre-validated — only the final URL is
+                # checked here, so a public -> internal -> public chain
+                # still makes the internal request inside the solver. The
+                # content is refused, but the request itself is not
+                # preventable from this side.
                 final_url = str(solution.get('url') or url)
                 if self._ssrf_protected and not self.validate_url_target(final_url):
                     logger.warning(f"FlareSolverr: SSRF guard refused final URL {final_url}")
                     return None, None, 'text/html', 403
                 content_type = solution.get('headers', {}).get('Content-Type', 'text/html').split(';')[0]
                 response = solution.get('response', '')
+                if len(str(response).encode("utf-8", "ignore")) > self._max_body_bytes:
+                    logger.warning(
+                        f"FlareSolverr: body exceeds max_body_bytes "
+                        f"({self._max_body_bytes}); refusing.")
+                    return None, None, content_type, 413
+                # Cross-attribution guard: the shared browser session must
+                # have landed on the requested host (www-normalized). A
+                # racing navigation can otherwise return ANOTHER URL's
+                # body, which would be indexed under this URL.
+                _req_host = (urlparse(url).hostname or "").lower().removeprefix("www.")
+                _fin_host = (urlparse(final_url).hostname or "").lower().removeprefix("www.")
+                if _fin_host != _req_host:
+                    logger.warning(
+                        f"FlareSolverr: solver landed on {_fin_host!r}, "
+                        f"expected {_req_host!r} for {url}; refusing body")
+                    return None, None, '', None
                 if 'text' in content_type:
                     return response, None, content_type, int(solution.get('status', 200))
-                else:
-                    # FlareSolverr usually returns binary as b64, but we handle text mostly
-                    return None, response.encode('utf-8'), content_type, int(solution.get('status', 200))
+                # Non-text solver bodies arrive lossily decoded through
+                # JSON text: never encode-and-pray. Only a complete PDF
+                # (magic + EOF) is returned as binary; anything else is a
+                # leg failure the chain can fall through from.
+                _encoded = str(response).encode("utf-8", "ignore")
+                _is_pdf, _has_eof = _pdf_sniff(_encoded)
+                if _is_pdf and _has_eof:
+                    return None, _encoded, 'application/pdf', int(solution.get('status', 200))
+                # Cookie bounce: retry through curl_cffi carrying the
+                # clearance cookies the solver just earned — the proper
+                # way to fetch a CF-protected binary (PDF) the browser
+                # leg cannot return faithfully.
+                _solver_cookies: dict[str, str] = {}
+                for _c in solution.get('cookies') or []:
+                    if isinstance(_c, dict) and _c.get("name"):
+                        _solver_cookies[str(_c["name"])] = str(
+                            _c.get("value", ""))
+                if _solver_cookies:
+                    _bounced = await self._fetch_curl_cffi(
+                        url, cookies_override={
+                            **self._parse_cookies(), **_solver_cookies})
+                    if _bounced[0] is not None or _bounced[1] is not None:
+                        return _bounced
+                logger.warning(
+                    "FlareSolverr: non-text body is not a complete PDF; "
+                    "refusing mangled binary")
+                return None, None, content_type, None
             logger.warning(
                 f"FlareSolverr: target site returned "
                 f"HTTP {solution.get('status')!r} after solve"
@@ -3734,10 +4174,20 @@ class NetworkFetcher:
         # Strategy dispatch
         text, binary, ctype, status = None, None, '', None
 
+        def _usable(_text: str | None, _binary: bytes | None) -> bool:
+            """Content is usable unless it is a TRUNCATED PDF (sniffed PDF
+            magic without the EOF marker): such a body falls through to
+            the next leg instead of being returned as a success."""
+            if _binary:
+                _is_pdf, _has_eof = _pdf_sniff(_binary)
+                if _is_pdf and not _has_eof:
+                    return False
+            return _text is not None or _binary is not None
+
         if strategy == "fast":
             text, binary, ctype, status = self._normalize_fetch(
                 await self._fetch_aiohttp(url))
-            if text is not None or binary is not None:
+            if _usable(text, binary):
                 return text, binary, ctype, status
             raise RuntimeError("FETCH_FAILED")
 
@@ -3750,7 +4200,7 @@ class NetworkFetcher:
             aio, curl = await asyncio.gather(
                 self._fetch_aiohttp(url), self._fetch_curl_cffi(url))
             text, binary, ctype, status = self._pick_fetch(aio, curl)
-            if text is not None or binary is not None:
+            if _usable(text, binary):
                 return text, binary, ctype, status
             raise RuntimeError("FETCH_FAILED")
 
@@ -3758,15 +4208,15 @@ class NetworkFetcher:
             aio, curl = await asyncio.gather(
                 self._fetch_aiohttp(url), self._fetch_curl_cffi(url))
             text, binary, ctype, status = self._pick_fetch(aio, curl)
-            if text is not None or binary is not None:
+            if _usable(text, binary):
                 return text, binary, ctype, status
             text, binary, ctype, status = self._normalize_fetch(
                 await self._fetch_flaresolverr(url))
-            if text is not None or binary is not None:
+            if _usable(text, binary):
                 return text, binary, ctype, status
             text, binary, ctype, status = self._normalize_fetch(
                 await self._try_plugin_fetchers(url))
-            if text is not None or binary is not None:
+            if _usable(text, binary):
                 return text, binary, ctype, status
             raise RuntimeError("FETCH_FAILED")
 
@@ -3783,6 +4233,14 @@ class NetworkFetcher:
         c_text, c_bin, c_ctype, c_status = curl
         if (a_text is not None or a_bin is not None) and (
                 c_text is not None or c_bin is not None):
+            # PDF integrity beats tie rules: a complete PDF beats a
+            # truncated one whatever the declared statuses say.
+            _a_pdf = _pdf_sniff(a_bin) if a_bin else (False, False)
+            _c_pdf = _pdf_sniff(c_bin) if c_bin else (False, False)
+            if _a_pdf[0] and not _a_pdf[1] and not (_c_pdf[0] and not _c_pdf[1]):
+                return curl
+            if _c_pdf[0] and not _c_pdf[1] and not (_a_pdf[0] and not _a_pdf[1]):
+                return aio
             # Both succeeded: prefer the one with a 200; a 404/soft-block from
             # one leg while the other returns 200 means the 200 is the truth.
             if a_status == 200:
@@ -3933,11 +4391,20 @@ class DocumentParser:
             try:
                 text_parts = []
                 ocr_pages = 0
+                pages_failed = 0
                 meta = {"page_count": doc.page_count, "parser": "pymupdf"}
 
                 for page_num in range(doc.page_count):
-                    page = doc.load_page(page_num)
-                    text = page.get_text()
+                    try:
+                        page = doc.load_page(page_num)
+                        text = page.get_text()
+                    except Exception as _page_err:
+                        # Salvage: one bad page must not discard the whole
+                        # document (previously a single exception -> "").
+                        pages_failed += 1
+                        logger.warning(
+                            f"PDF page {page_num + 1} failed: {_page_err}")
+                        continue
                     if text.strip():
                         text_parts.append(f"## Page {page_num + 1}\n\n{text.strip()}")
                         continue
@@ -3949,6 +4416,9 @@ class DocumentParser:
                     else:
                         text_parts.append(f"## Page {page_num + 1} (ocr: no text extracted)\n\n")
 
+                if pages_failed:
+                    meta["pages_failed"] = pages_failed
+                    meta["partial"] = True
                 if ocr_pages:
                     meta["parser"] = "pymupdf+ocr"
                     meta["ocr_pages"] = ocr_pages
@@ -3988,6 +4458,10 @@ class DocumentParser:
                     if item.get_type() == 9:  # ITEM_DOCUMENT
                         # Extract text from XHTML using regex
                         content = item.get_content().decode('utf-8', errors='ignore')
+                        # Zip-bomb guard: a member decompressing far beyond
+                        # the (already size-capped) archive is skipped.
+                        if len(content) > 20_000_000:
+                            continue
                         # Simple tag stripping
                         content = re.sub(r'<script[^>]*>.*?</script>', '', content, flags=re.DOTALL)
                         content = re.sub(r'<style[^>]*>.*?</style>', '', content, flags=re.DOTALL)
@@ -4008,6 +4482,10 @@ class DocumentParser:
                 text_parts = []
                 for name in zf.namelist():
                     if name.endswith('.xhtml') or name.endswith('.html'):
+                        # Zip-bomb guard: refuse members whose declared
+                        # uncompressed size is implausible before reading.
+                        if zf.getinfo(name).file_size > 20_000_000:
+                            continue
                         content = zf.read(name).decode('utf-8', errors='ignore')
                         content = re.sub(r'<[^>]+>', ' ', content)
                         content = re.sub(r'\s+', ' ', content).strip()
@@ -4082,7 +4560,7 @@ class DocumentParser:
         return body, {"parser": "fallback"}
 
     @staticmethod
-    async def parse_text(content: str, url: str) -> tuple[str, dict[str, Any]]:
+    async def parse_text(content: str, _url: str) -> tuple[str, dict[str, Any]]:
         """Parse a plain-text / markdown local file as-is (no HTML cleaning).
 
         Returns the raw text for the chunker (which applies `_tidy_markdown_text`
@@ -4311,20 +4789,12 @@ class CrawlerPlanner:
         """Fetch (and cache) the robots.txt body for one origin."""
         if netloc in self._robots_body:
             return self._robots_body[netloc]
-        if not NetworkFetcher.validate_url_target(robots_url):
-            logger.warning(f"SSRF guard refused crawler target: {robots_url}")
-            self._robots_body[netloc] = None
-            return None
-        body: str | None = None
-        try:
-            async with aiohttp.ClientSession() as session, session.get(
-                robots_url, timeout=ClientTimeout(total=10),
-                headers={"User-Agent": self._user_agent},
-            ) as resp:
-                body = (await resp.text()) if resp.status == 200 else None
-        except Exception as e:
-            logger.warning(f"Failed to fetch robots.txt ({robots_url}): {e}")
-            body = None
+        # Per-hop validated fetch (mirror of the aiohttp leg): a redirect
+        # into a private/metadata address is refused, never followed.
+        body = await NetworkFetcher._fetch_validated_text(
+            robots_url, self._user_agent, 10,
+            int(self.config.get('network.max_body_bytes', 20000000)),
+            validate=bool(self.config.get('network.ssrf_protection', True)))
         self._robots_body[netloc] = body
         return body
 
@@ -4413,7 +4883,11 @@ class CrawlerPlanner:
         """
         try:
             import lxml.etree as _etree
-            root = _etree.fromstring(xml.encode("utf-8"))
+            # Hardened parser: sitemap XML is server-controlled input —
+            # never resolve entities or touch the network while parsing.
+            _parser = _etree.XMLParser(resolve_entities=False,
+                                       no_network=True, recover=False)
+            root = _etree.fromstring(xml.encode("utf-8"), parser=_parser)
             locs: list[str] = []
             for el in root.iter():
                 if el.text and el.text.strip() and _etree.QName(el).localname == "loc":
@@ -4443,7 +4917,11 @@ class CrawlerPlanner:
         """
         try:
             import lxml.etree as _etree
-            root = _etree.fromstring(xml.encode("utf-8"))
+            # Hardened parser: sitemap XML is server-controlled input —
+            # never resolve entities or touch the network while parsing.
+            _parser = _etree.XMLParser(resolve_entities=False,
+                                       no_network=True, recover=False)
+            root = _etree.fromstring(xml.encode("utf-8"), parser=_parser)
             return _etree.QName(root).localname.lower() == "sitemapindex"
         except Exception:
             return bool(re.search(r"<sitemapindex[\s>]", xml, re.IGNORECASE))
@@ -4460,25 +4938,34 @@ class CrawlerPlanner:
         pages: list[str] = []
         frontier: list[tuple[str, int]] = [(sitemap_url, 0)]
         max_depth = int(self.config.get('crawler.sitemap_index_depth', 3) or 0)
+        # Budgets enforced DURING expansion (previously only after it, so a
+        # 10k-child index fetched every child before the page cap bit): once
+        # the page budget is met, further sitemap fetches would be discarded
+        # anyway; and total sitemap fetches are bounded regardless.
+        page_limit = int(self.sitemap_limit or 0)
+        max_sitemaps = max(500, 4 * (page_limit or 500))
+        fetches = 0
 
         while frontier:
-            current, depth = frontier.pop(0)
+            if page_limit > 0 and len(pages) >= page_limit:
+                break
+            if fetches >= max_sitemaps:
+                logger.warning(
+                    f"Sitemap fetch budget ({max_sitemaps}) reached at "
+                    f"{sitemap_url}; remaining children will not be fetched.")
+                break
+            fetches += 1
+            current, depth = frontier.pop()
             if current in seen:
                 continue
             seen.add(current)
-            if not NetworkFetcher.validate_url_target(current):
-                logger.warning(f"SSRF guard refused crawler target: {current}")
-                continue
-            try:
-                async with aiohttp.ClientSession() as session, session.get(
-                    current, timeout=ClientTimeout(total=30),
-                    headers={"User-Agent": self._user_agent},
-                ) as resp:
-                    if resp.status != 200:
-                        continue
-                    xml = await resp.text()
-            except Exception as e:
-                logger.warning(f"Failed to parse sitemap {current}: {e}")
+            # Per-hop validated fetch (see _fetch_robots_body): redirect
+            # hops into private space are refused before they are fetched.
+            xml = await NetworkFetcher._fetch_validated_text(
+                current, self._user_agent, 30,
+                int(self.config.get('network.max_body_bytes', 20000000)),
+                validate=bool(self.config.get('network.ssrf_protection', True)))
+            if xml is None:
                 continue
 
             if self._is_sitemap_index(xml):
@@ -4944,9 +5431,20 @@ _LOCAL_EXTENSIONS = frozenset({".pdf", ".docx", ".epub", ".html", ".htm",
 class HoardCore:
     """Main entry point for scraping, crawling, and searching."""
 
-    def __init__(self, vault_name: str | list[str] | tuple[str, ...] | None = None):
-        self.config = ConfigManager()
+    def __init__(self, vault_name: str | list[str] | tuple[str, ...] | None = None,
+                 backfill: bool = True,
+                 config_path: str | None = None):
+        # Only pass an explicit path through: ConfigManager() with no arg
+        # is the singleton default path (and test doubles stub it zero-arg).
+        self.config = (ConfigManager(config_path) if config_path is not None
+                       else ConfigManager())
         self.last_ingest_report: dict[str, Any] | None = None
+        # URLs that junk/failed during discovery this run: demoted out of
+        # later hunts' pools instead of re-occupying top slots every pass.
+        self._discovery_negative: set[str] = set()
+        # When True, human progress/report chatter goes to stderr so a
+        # --json stdout document stays the ONLY thing on stdout.
+        self.progress_to_stderr = False
         self.bus = EventBus()
         self.plugins = PluginManager(self.config).discover()
 
@@ -4964,11 +5462,16 @@ class HoardCore:
             names = []
         self.vault = VaultManager(self.config, names[0] if names else None,
                                   event_bus=self.bus,
-                                  embeddings=EmbeddingsEngine(self.config))
+                                  embeddings=EmbeddingsEngine(self.config),
+                                  backfill=backfill)
         shared_engine = self.vault.embeddings
+        # Companions are PHYSICALLY read-only (SQLite mode=ro for existing
+        # vaults; an empty in-memory shell for missing ones — opening a
+        # companion creates no files and can receive no content writes).
         self.vaults = [self.vault] + [
             VaultManager(self.config, n, event_bus=self.bus,
-                         embeddings=shared_engine)
+                         embeddings=shared_engine, backfill=False,
+                         read_only=True)
             for n in names[1:]
         ]
         self.vault_name = self.vault.vault_name
@@ -4983,6 +5486,13 @@ class HoardCore:
         self._register_plugins()
         self.save_binary = self.config.get('storage.save_binary', True)
         self.save_raw_html = self.config.get('storage.save_raw_html', False)
+
+    def _progress_print(self, msg: str, **_ignored: Any) -> None:
+        """Emit human progress chatter (research/solve stages). Routed to
+        stderr when the caller asked for machine-readable stdout (--json),
+        so JSON consumers only ever see the JSON document on stdout."""
+        print(msg, file=sys.stderr if self.progress_to_stderr else sys.stdout,
+              flush=True)
 
     def _register_plugins(self) -> None:
         """Wire discovered entry-point plugins into the pipeline (G1).
@@ -5103,11 +5613,15 @@ class HoardCore:
                                  f"(parsers.enable_{ext_kind}=false)"}
 
         url = self._local_url(relpath)
+        max_local = int(self.config.get('network.max_body_bytes', 20000000))
         try:
             with open(abs_path, "rb") as fh:
-                data = fh.read()
+                data = fh.read(max_local + 1)
         except OSError as e:
             return [], {"error": f"LOCAL_READ_FAILED: {relpath!r}: {e}"}
+        if len(data) > max_local:
+            return [], {"error": f"LOCAL_TOO_LARGE: {relpath!r} exceeds "
+                                f"network.max_body_bytes ({max_local})"}
 
         text = data.decode("utf-8", errors="ignore")
         parser_meta: dict[str, Any] = {
@@ -5145,7 +5659,7 @@ class HoardCore:
         # Boilerplate detection applies to real HTML; raw text/markdown is
         # ingested as-authored (a short note is still evidence).
         if ext in (".html", ".htm"):
-            junk = self._detect_junk(markdown, text, parser_meta, 0.5)
+            junk = self._detect_junk(markdown, 0.5)
             if junk:
                 logger.info(f"local: skipping {relpath} (junk: {junk}).")
                 return [], {"junk": True, "junk_reason": junk}
@@ -5549,11 +6063,17 @@ class HoardCore:
             max_per_source=max_per_source)
         memory_chunks = (raw_memory if (keep_low or not apply_filter_low)
                          else self._drop_low_confidence(raw_memory))
+        # Absolute-signal gate: set-relative 'high' alone does not prove the
+        # vault answers the question (the top hit of any keyword-backed set
+        # is crowned 'high' by construction). Require an all-term AND hit
+        # (and_hit) alongside it, so a coincidental OR/token overlap can no
+        # longer silently skip live DISCOVER.
         answered = (answer_first and memory_chunks and any(
-            c.metadata.get('confidence') == 'high' for c in memory_chunks))
+            c.metadata.get('confidence') == 'high' and c.metadata.get('and_hit')
+            for c in memory_chunks))
 
         if answered:
-            print("\n[0/ANSWER-FIRST] memory answers the question; skipping DISCOVER", flush=True)
+            self._progress_print("\n[0/ANSWER-FIRST] memory answers the question; skipping DISCOVER")
             chunks: list[Chunk] = memory_chunks
             dropped_low: list[str] = ([] if keep_low else [
                 c.metadata.get('source_url', '?')
@@ -5567,10 +6087,10 @@ class HoardCore:
             if discover is not None and discover <= 0:
                 logger.info("Skipping DISCOVER (--discover 0 = recall-only).")
             else:
-                print(f"\n[1/DISCOVER] searching web for: {question!r} (top {discover})", flush=True)
+                self._progress_print(f"\n[1/DISCOVER] searching web for: {question!r} (top {discover})")
                 await self._discover_and_ingest(question, discover, strategy, force_refresh=False)
 
-            print(f"\n[2/RECALL] hybrid-retrieving top {recall} chunks", flush=True)
+            self._progress_print(f"\n[2/RECALL] hybrid-retrieving top {recall} chunks")
             raw_chunks = self._search_across_vaults(
                 question, limit=recall, domain=None, hybrid=True,
                 max_per_source=max_per_source)
@@ -5586,13 +6106,13 @@ class HoardCore:
                 if c.metadata.get('confidence') == 'low' and c not in chunks
             ])
             if not chunks:
-                print("  -> no chunks retrieved")
+                self._progress_print("  -> no chunks retrieved")
                 return None
 
         out_path = self.resolve_artifact_out(out_path)
         os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
 
-        print("\n[3/EMIT] writing grounding context", flush=True)
+        self._progress_print("\n[3/EMIT] writing grounding context")
         with open(out_path, "w", encoding="utf-8") as f:
             f.write(f"# Grounding Context\n## Question\n{question}\n\n")
             if answered:
@@ -5626,7 +6146,7 @@ class HoardCore:
             f.write(self.citation_list(sorted(seen)))
 
         abs_path = os.path.abspath(out_path)
-        print(f"\n=== DONE. {len(chunks)} chunks, {len(seen)} sources -> {abs_path}")
+        self._progress_print(f"\n=== DONE. {len(chunks)} chunks, {len(seen)} sources -> {abs_path}")
         return abs_path
 
     # ------------------------------------------------------------------
@@ -5733,6 +6253,8 @@ class HoardCore:
         stats: dict[str, Any] = {
             "raw": len(chunks), "kept": 0, "dropped": 0, "fallback": False,
             "open": False, "entities_required": bool(entity_anchors),
+            "drop_reasons": {}, "dropped_chunks": [],
+            "fallback_candidates": 0, "fallback_best_score": None,
         }
         if not anchors or not chunks:
             stats["kept"] = len(chunks)
@@ -5751,8 +6273,23 @@ class HoardCore:
             entity_hits = sum(1 for e in entities
                               if re.search(r"\b" + re.escape(e) + r"\b", text))
             overlap = len(front_tokens & self._distinctive_tokens(c.text))
-            if (anchor_hits >= min_anchors and overlap >= min_overlap
-                    and (not entities or entity_hits >= min_entities)):
+            reasons: list[str] = []
+            if entities and entity_hits < min_entities:
+                reasons.append("no_entity_anchor")
+            if anchor_hits < min_anchors:
+                reasons.append("no_topic_anchor")
+            if overlap < min_overlap:
+                reasons.append("low_front_overlap")
+            if reasons:
+                # Primary reason = first failing conjunct (entity →
+                # anchor → overlap); full list kept per chunk.
+                stats["drop_reasons"][reasons[0]] = (
+                    stats["drop_reasons"].get(reasons[0], 0) + 1)
+                stats["dropped_chunks"].append({
+                    "source_url": c.metadata.get("source_url") or "?",
+                    "reasons": reasons, "anchor_hits": anchor_hits,
+                    "entity_hits": entity_hits, "overlap": overlap})
+            else:
                 kept.append(c)
         if not kept and bool(self.config.get('solve.relevance_fallback', True)):
             # A weak match must still touch the topic. Never resurrect a
@@ -5761,16 +6298,69 @@ class HoardCore:
             anchored = [c for c in chunks if self._has_anchor(c.text, anchors)]
             if entities:
                 anchored = [c for c in anchored if self._has_anchor(c.text, entities)]
+            stats["fallback_candidates"] = len(anchored)
             if anchored:
                 best = max(anchored, key=lambda c: self._relevance_score(
                     c, anchors | entities, front_tokens))
                 kept = [best]
                 stats["fallback"] = True
+                stats["fallback_best_score"] = float(self._relevance_score(
+                    best, anchors | entities, front_tokens))
         if not kept:
             stats["open"] = True
         stats["kept"] = len(kept)
         stats["dropped"] = len(chunks) - len(kept)
         return kept, stats
+
+    @staticmethod
+    def _sentence_spans(collapsed: str) -> list[tuple[int, str]]:
+        """Sentence spans of collapsed text: (offset, sentence) split on
+        [.!?] followed by whitespace/end — decimal-bearing sentences
+        ('rose by 3.5 tonnes') stay whole because their period is not
+        followed by whitespace."""
+        spans: list[tuple[int, str]] = []
+        start = 0
+        for m in re.finditer(r"[.!?](?=\s|$)", collapsed):
+            raw = collapsed[start:m.end()]
+            sent = raw.strip()
+            if sent:
+                spans.append((start + (len(raw) - len(raw.lstrip())), sent))
+            start = m.end()
+        return spans
+
+    @staticmethod
+    def _dossier_fragment(text: str, start: int = 0, width: int = 240,
+                          anchors: set[str] | None = None) -> str | None:
+        """Labelled fallback fragment when no complete sentence exists:
+        a contiguous word-boundary-trimmed window (still a verbatim
+        substring of the collapsed chunk), never stitched or re-cased."""
+        collapsed = " ".join(text.split())
+        if start > 0:
+            nxt = collapsed.find(" ", start)
+            if nxt < 0:
+                return None
+            start = nxt + 1
+        window = collapsed[start:start + width]
+        cut = window.rfind(" ")
+        if cut > 60:
+            window = window[:cut]
+        window = window.strip()
+        # Advance to the first word starting with an allowed character.
+        for i, ch in enumerate(window):
+            if (ch.isupper() or ch.isdigit() or ch in "$₱") and (
+                    i == 0 or window[i - 1] == " "):
+                window = window[i:]
+                break
+        else:
+            return None
+        if len(window) < 40 or "#" in window or '"' in window \
+                or "“" in window or "”" in window:
+            return None
+        if anchors and not any(
+                re.search(r"\b" + re.escape(a) + r"\b", window.lower())
+                for a in anchors):
+            return None
+        return window
 
     @staticmethod
     def _dossier_snippet(text: str, start: int = 0, width: int = 240) -> str:
@@ -5801,9 +6391,10 @@ class HoardCore:
         seg = collapsed[start:start + width]
         if not seg or "#" in seg[:16] or seg.lstrip().startswith(("?", "...", "- ")):
             return None
-        for m in re.finditer(r"[^.!?\n]{40,}[.!?](?=\s|$)", seg):
-            sent = m.group(0).strip()
-            if len(sent) < 40 or "#" in sent or not sent[0].isupper():
+        for _off, sent in HoardCore._sentence_spans(seg):
+            if len(sent) < 40:
+                continue
+            if "#" in sent or not sent[0].isupper():
                 continue
             # A nested double-quoted phrase cannot be replaced without
             # breaking the verbatim chain (normalize folds curly vs straight
@@ -5832,9 +6423,10 @@ class HoardCore:
         collapsed = " ".join(text.split())
         seg = collapsed[:window]
         candidates: list[tuple[int, int, str]] = []
-        for m in re.finditer(r"[^.!?\n]{40,}[.!?](?=\s|$)", seg):
-            sent = m.group(0).strip()
-            if len(sent) < 40 or "#" in sent or not sent[0].isupper():
+        for _off, sent in HoardCore._sentence_spans(seg):
+            if len(sent) < 40:
+                continue
+            if "#" in sent or not sent[0].isupper():
                 continue
             if '"' in sent or "\u201c" in sent or "\u201d" in sent:
                 continue
@@ -5889,8 +6481,39 @@ class HoardCore:
         """True when recall already returns a usable hit for this front
         (SIEGE answer-first: a stocked front is not re-hunted)."""
         hits = self._search_across_vaults(front_query, limit=3, hybrid=True)
-        return any(c.metadata.get('confidence') in ('high', 'medium')
+        # Absolute-signal rule at the SOLVE threshold: an all-term AND hit
+        # at medium-or-better, not merely a set-relative band. Research is
+        # stricter (high + and_hit) because it skips the whole hunt on one
+        # hit; solve additionally requires >= saturation front-stamped
+        # sources in the caller (solve_task), so a medium AND hit from the
+        # fts_fast path is usable evidence here.
+        return any(c.metadata.get('and_hit')
+                   and c.metadata.get('confidence') in ('high', 'medium')
                    for c in hits)
+
+    def _recall_front(self, fq: str, recall_n: int, max_per_source: int,
+                      apply_filter_low: bool, keep_low: bool,
+                      anchors: set[str],
+                      entities: set[str]) -> tuple[list[Chunk], dict[str, Any]]:
+        """The ONE recall path for a front (probe and final recall alike):
+        hybrid search → filter_low → relevance gate → quotability count.
+
+        Saturation must mean evidence, not just stored sources: stats gain
+        `quotable_chunks`/`quotable_sources` (kept chunks yielding at least
+        one complete dossier sentence) so answer-first, the pass loop, and
+        the exit code all key on usable evidence."""
+        raw = self._search_across_vaults(fq, limit=recall_n, hybrid=True,
+                                         max_per_source=max_per_source)
+        raw = (raw if (keep_low or not apply_filter_low)
+               else self._drop_low_confidence(raw))
+        kept, stats = self._filter_front_relevant(raw, fq, anchors, entities)
+        quotable = [c for c in kept
+                    if self._dossier_quotes(c.text)
+                    or self._dossier_fragment(c.text, anchors=anchors or None)]
+        stats["quotable_chunks"] = len(quotable)
+        stats["quotable_sources"] = len(
+            {c.metadata.get("source_url") or "?" for c in quotable})
+        return kept, stats
 
     def _detect_barriers(self, chunks: list[Chunk],
                          limit: int = 10) -> list[dict[str, Any]]:
@@ -5900,10 +6523,12 @@ class HoardCore:
         pats = [p.strip().lower() for p in str(
             self.config.get('solve.barrier_patterns', '')
             or DEFAULT_SOLVE_BARRIERS).split(',') if p.strip()]
+        classes_on = bool(self.config.get('solve.barrier_classes', True))
         out: list[dict[str, Any]] = []
         for c in chunks:
             collapsed = " ".join(c.text.split())
             low = collapsed.lower()
+            matched = False
             for p in pats:
                 idx = low.find(p)
                 if idx < 0:
@@ -5914,7 +6539,21 @@ class HoardCore:
                         collapsed, max(0, idx - 60), 220),
                     "chunk": c,
                 })
+                matched = True
                 break
+            if not matched and classes_on:
+                for cls_name, rx in _BARRIER_CLASSES:
+                    m = rx.search(collapsed)
+                    if not m:
+                        continue
+                    out.append({
+                        "pattern": f"[{cls_name}] {m.group(0)}",
+                        "class": cls_name,
+                        "snippet": self._dossier_snippet(
+                            collapsed, max(0, m.start() - 60), 220),
+                        "chunk": c,
+                    })
+                    break
             if len(out) >= limit:
                 break
         return out
@@ -5942,12 +6581,17 @@ class HoardCore:
                           & self._distinctive_tokens(cb.text))
                 if len(shared) < min_shared:
                     continue
-                va = {m.group(2).lower(): m.group(1)
-                      for m in self._TENSION_NUM_RE.finditer(ca.text)}
-                vb = {m.group(2).lower(): m.group(1)
-                      for m in self._TENSION_NUM_RE.finditer(cb.text)}
-                conflicts = [(u, va[u], vb[u])
-                             for u in sorted(set(va) & set(vb)) if va[u] != vb[u]]
+                def _vals(txt: str) -> dict[str, set[str]]:
+                    d: dict[str, set[str]] = {}
+                    for m in self._TENSION_NUM_RE.finditer(txt):
+                        d.setdefault(m.group(2).lower(), set()).add(m.group(1))
+                    return d
+
+                va, vb = _vals(ca.text), _vals(cb.text)
+                conflicts = [(u, x, y)
+                             for u in sorted(set(va) & set(vb))
+                             for x in sorted(va[u]) for y in sorted(vb[u])
+                             if x != y]
                 if not conflicts:
                     continue
                 out.append({"fronts": (fa, fb),
@@ -5958,17 +6602,138 @@ class HoardCore:
                     return out
         return out
 
+    def _detect_intra_tensions(self, by_front: dict[str, list[Chunk]],
+                               limit: int = 12) -> list[dict[str, Any]]:
+        """Same-source numeric tensions the cross-front detector cannot
+        see: a target vs projection inside ONE chunk (or across chunks of
+        ONE source), labelled as such — never presented as two sources
+        disagreeing. A modal verb (target/project/remain below/goal) on
+        at least one side is the false-positive guard against regional
+        value lists and ranges."""
+        modal = re.compile(
+            r"\b(target|achiev\w*|project\w*|forecast\w*|remain below|goal)\b",
+            re.I)
+        min_shared = max(3, int(self.config.get('solve.tension_min_shared', 5) or 5))
+
+        def _mentions(chunk: Chunk) -> list[tuple[str, str, str]]:
+            collapsed = " ".join(chunk.text.split())
+            out_m: list[tuple[str, str, str]] = []
+            for _off, sent in self._sentence_spans(collapsed):
+                for m in self._TENSION_NUM_RE.finditer(sent):
+                    out_m.append((m.group(2).lower(), m.group(1), sent))
+            return out_m
+
+        out: list[dict[str, Any]] = []
+        # Within-chunk: differing same-unit values with modal language.
+        for label, chunks in by_front.items():
+            for c in chunks:
+                by_unit: dict[str, list[tuple[str, str]]] = {}
+                for unit, val, sent in _mentions(c):
+                    by_unit.setdefault(unit, []).append((val, sent))
+                done = False
+                for unit, items in by_unit.items():
+                    if done:
+                        break
+                    if len({v for v, _s in items}) < 2:
+                        continue
+                    ordered = sorted(items)
+                    for i in range(len(ordered)):
+                        if done:
+                            break
+                        for j in range(i + 1, len(ordered)):
+                            va_, sa = ordered[i]
+                            vb_, sb = ordered[j]
+                            if va_ == vb_:
+                                continue
+                            if not (modal.search(sa) or modal.search(sb)):
+                                continue
+                            shared = (self._distinctive_tokens(sa)
+                                      & self._distinctive_tokens(sb))
+                            # 2, not 3: hyphenated compounds count once
+                            # ("self-sufficiency" is one token), and the
+                            # modal requirement above is the real guard
+                            # against value-list false positives.
+                            if len(shared) < 2:
+                                continue
+                            out.append({
+                                "fronts": (label, label),
+                                "kind": "within-chunk target-vs-projection",
+                                "shared": sorted(shared)[:5],
+                                "conflicts": [(unit, va_, vb_)],
+                                "chunk_a": c, "chunk_b": c,
+                                "sentence_a": sa, "sentence_b": sb})
+                            done = True
+                            break
+                if len(out) >= limit:
+                    return out
+        # Within-source: same URL across chunks (any fronts), stronger
+        # shared-vocabulary requirement (the configured tension bar).
+        by_url: dict[str, list[tuple[str, Chunk, str, str, str]]] = {}
+        for label, chunks in by_front.items():
+            for c in chunks:
+                url = c.metadata.get("source_url") or "?"
+                for unit, val, sent in _mentions(c):
+                    by_url.setdefault(url, []).append((label, c, unit, val, sent))
+        for _url, items in by_url.items():
+            if len(out) >= limit:
+                break
+            units: dict[str, list[tuple[str, Chunk, str, str]]] = {}
+            for label, c, unit, val, sent in items:
+                units.setdefault(unit, []).append((label, c, val, sent))
+            for unit, its in units.items():
+                if len({v for _l, _c, v, _s in its}) < 2:
+                    continue
+                ordered = sorted(its, key=lambda t: (t[2], t[3]))
+                hit = False
+                for i in range(len(ordered)):
+                    if hit:
+                        break
+                    for j in range(i + 1, len(ordered)):
+                        la, ca, va_, sa = ordered[i]
+                        lb, cb, vb_, sb = ordered[j]
+                        if va_ == vb_ or ca is cb:
+                            continue
+                        if not (modal.search(sa) or modal.search(sb)):
+                            continue
+                        shared = (self._distinctive_tokens(sa)
+                                  & self._distinctive_tokens(sb))
+                        if len(shared) < min_shared:
+                            continue
+                        out.append({
+                            "fronts": (la, lb),
+                            "kind": "within-source",
+                            "shared": sorted(shared)[:5],
+                            "conflicts": [(unit, va_, vb_)],
+                            "chunk_a": ca, "chunk_b": cb,
+                            "sentence_a": sa, "sentence_b": sb})
+                        hit = True
+                        break
+                if hit:
+                    break
+        return out[:limit]
+
     def _bridge_candidates(self, front_labels: list[str],
-                           threshold: float, top_k: int) -> list[dict[str, Any]]:
+                           threshold: float, top_k: int,
+                           diagnostics: dict[str, Any] | None = None
+                           ) -> list[dict[str, Any]]:
         """Chunks whose embedding sits near >= 2 front centroids.
 
         This is the computational form of cross-domain synthesis: a chunk
         that is simultaneously close to two attack fronts carries the
         vocabulary/structure of both, which is exactly where a non-obvious
-        bridge between literatures is most likely to hide (the peel_anchor
-        stress test found its protocol this way — by juxtaposition, not by
-        any single source stating it)."""
+        bridge between literatures is most likely to hide (the
+        frontier-synthesis stress test that motivated this protocol found
+        its protocol this way — by juxtaposition, not by any single
+        source stating it)."""
+        if diagnostics is not None:
+            diagnostics.update({"enabled": True, "reason": "ok",
+                                "stamped_per_front": {}, "dim_skipped": 0,
+                                "best_second_sim": None, "best_pair": None,
+                                "near_miss_band": 0})
         if _np is None or not self.vault.embeddings.enabled:
+            if diagnostics is not None:
+                diagnostics.update({"enabled": False,
+                                    "reason": "embeddings_unavailable"})
             return []
         expected = self.vault._vector_dim * self.vault.embeddings.bytes_per_dim
         fidx = {name: i for i, name in enumerate(front_labels)}
@@ -5981,19 +6746,28 @@ class HoardCore:
         blobs: list[bytes] = []
         labels: list[int] = []
         meta: list[tuple[str, int, str]] = []
+        _dim_skipped = 0
         for blob, mj, url, rid, text in rows:
-            if not blob or len(blob) != expected:
-                continue
             try:
                 f = (json.loads(mj) or {}).get("front") if mj else None
             except (TypeError, ValueError):
                 f = None
             if f not in fidx:
                 continue
+            if not blob or len(blob) != expected:
+                _dim_skipped += 1
+                continue
             blobs.append(blob)
             labels.append(fidx[f])
             meta.append((url, rid, text))
+        if diagnostics is not None:
+            diagnostics["dim_skipped"] = _dim_skipped
+            diagnostics["stamped_per_front"] = {
+                front_labels[i]: labels.count(i)
+                for i in range(len(front_labels))}
         if len(set(labels)) < 2:
+            if diagnostics is not None:
+                diagnostics["reason"] = "insufficient_stamped_fronts"
             return []
         if self.vault.embeddings.bytes_per_dim == 1:
             arr = _np.frombuffer(b"".join(blobs), dtype=_np.int8).astype(_np.float32) / 127.0
@@ -6024,6 +6798,17 @@ class HoardCore:
                 "fronts": [front_labels[j] for j in top2],
                 "sims": [round(float(sims[i][j]), 2) for j in top2],
             })
+        if diagnostics is not None:
+            if sims.shape[1] >= 2 and sims.shape[0]:
+                _second = _np.sort(sims, axis=1)[:, -2]
+                _best = int(_np.argmax(_second))
+                diagnostics["best_second_sim"] = round(float(_second[_best]), 4)
+                diagnostics["best_pair"] = [
+                    front_labels[j] for j in _np.argsort(-sims[_best])[:2]]
+                diagnostics["near_miss_band"] = int(
+                    ((_second >= threshold - 0.10)
+                     & (near_counts < 2)).sum())
+            diagnostics["reason"] = "ok" if out else "below_threshold"
         return out
 
     def _write_dossier(self, question: str, fronts: list[tuple[str, str]],
@@ -6054,7 +6839,9 @@ class HoardCore:
 
         lines: list[str] = []
         cite: dict[str, int] = {}
-        emitted_quotes: set[str] = set()
+        emitted_quotes: dict[str, str] = {}
+        _emitted_counts: dict[str, int] = {"quotes": 0, "barriers": 0,
+                                           "tensions": 0, "bridges": 0}
 
         def cite_of(chunk: Chunk) -> str:
             url = chunk.metadata.get('source_url') or '?'
@@ -6065,14 +6852,16 @@ class HoardCore:
             return f"[V#{cite[url]}]"
 
         def add_quote(snippet: str | None, chunk: Chunk,
-                      suffix: str = "") -> bool:
+                      suffix: str = "", front_label: str | None = None,
+                      kind: str = "quotes") -> bool:
             """Append one deduplicated, verbatim quote line."""
             if not snippet:
                 return False
             key = normalize_claim(snippet)
             if not key or key in emitted_quotes:
                 return False
-            emitted_quotes.add(key)
+            emitted_quotes[key] = front_label or "earlier sections"
+            _emitted_counts[kind] = _emitted_counts.get(kind, 0) + 1
             lines.append(f'"{snippet}" {cite_of(chunk)}{suffix}')
             return True
 
@@ -6097,9 +6886,14 @@ class HoardCore:
                      f"{report['sources_per_front']}")
         for label, _fq in fronts:
             st = report["fronts"][label]
+            _acct = (f"attempted {st.get('attempted', 0)}, indexed "
+                     f"{st.get('indexed', 0)}, cached {st.get('cached', 0)}, "
+                     f"junk {st.get('junk', 0)}, failed {st.get('failed', 0)}, "
+                     f"elapsed {float(st.get('elapsed_s', 0.0)):.1f}s "
+                     f"(post-retry ledger)")
             lines.append(f"- {label} hunted on pass(es) "
                          f"{','.join(str(p) for p in st['hunted']) or '(answer-first: skipped)'} "
-                         f"— distinct sources: {st['sources']}")
+                         f"— distinct sources: {st['sources']}; {_acct}")
         lines.append("")
 
         rel = report.get("relevance") or {}
@@ -6112,8 +6906,13 @@ class HoardCore:
             lines.append("")
             for label, _fq in fronts:
                 st = rel.get(label) or {}
+                _dr = st.get("drop_reasons") or {}
+                _dr_txt = (f" dropped-by: entity={_dr.get('no_entity_anchor', 0)} "
+                           f"anchor={_dr.get('no_topic_anchor', 0)} "
+                           f"overlap={_dr.get('low_front_overlap', 0)}"
+                           if _dr else "")
                 lines.append(f"- {label}: {st.get('raw', 0)} recalled / "
-                             f"{st.get('kept', 0)} kept / {st.get('dropped', 0)} dropped"
+                             f"{st.get('kept', 0)} kept ({st.get('quotable_chunks', 0)} quotable) / {st.get('dropped', 0)} dropped{_dr_txt}"
                              + (" (FALLBACK: kept best weak match)" if st.get('fallback') else ""))
             lines.append("")
 
@@ -6129,10 +6928,38 @@ class HoardCore:
                              "support, so any claim here is [H] by construction.")
                 lines.append("")
                 continue
+            _anchors = set(report.get('topic_anchors') or [])
+            _quotable = 0
+            _emitted_here = 0
             for c in chunks:
                 conf = c.metadata.get('confidence', 'n/a')
-                for snippet in self._dossier_quotes(c.text):
-                    add_quote(snippet, c, suffix=f" (confidence: {conf})")
+                _snips = self._dossier_quotes(c.text)
+                if _snips:
+                    _quotable += 1
+                else:
+                    _frag = self._dossier_fragment(
+                        c.text, anchors=_anchors or None)
+                    if _frag:
+                        _quotable += 1
+                        if add_quote(_frag, c, suffix=f" (fragment, confidence: {conf})",
+                                     front_label=label):
+                            _emitted_here += 1
+                        continue
+                for snippet in _snips:
+                    if add_quote(snippet, c, suffix=f" (confidence: {conf})",
+                                 front_label=label):
+                        _emitted_here += 1
+            if _emitted_here == 0:
+                if _quotable == 0:
+                    lines.append(
+                        f"Kept {len(chunks)} chunk(s) passed the relevance "
+                        "gate but none yielded a complete quotable sentence "
+                        "— OPEN for quoting; claims here are [H].")
+                else:
+                    lines.append(
+                        "Kept chunk(s) are quotable but already quoted "
+                        "under earlier fronts — no new verbatim evidence "
+                        "for this front.")
             lines.append("")
 
         lines.append("## Claimed barriers")
@@ -6143,12 +6970,22 @@ class HoardCore:
                          "barrier claim is only as strong as its source and "
                          "its date.")
             lines.append("")
+            _barrier_hits = 0
             for b in barriers:
                 idx = " ".join(b["chunk"].text.split()).find(
                     " ".join(b["snippet"].split())[:60])
                 snippet = self._dossier_quote(b["chunk"].text, max(0, idx))
-                add_quote(snippet, b["chunk"],
-                          suffix=f' (matched barrier phrase: "{b["pattern"]}")')
+                if not snippet:
+                    snippet = self._dossier_fragment(
+                        b["chunk"].text, max(0, idx - 60))
+                if add_quote(snippet, b["chunk"],
+                             suffix=f' (matched barrier phrase: "{b["pattern"]}")',
+                             kind="barriers"):
+                    _barrier_hits += 1
+            if barriers and _barrier_hits == 0:
+                lines.append(
+                    f"{len(barriers)} barrier match(es) surfaced but none "
+                    "was quotable.")
             lines.append("")
         else:
             lines.append("No barrier phrases surfaced in the recalled set — "
@@ -6159,25 +6996,42 @@ class HoardCore:
         lines.append("## Cross-front tensions")
         lines.append("")
         if tensions:
-            lines.append("Deterministic heuristic: chunks from different "
-                         "fronts sharing distinctive vocabulary but disagreeing "
-                         "on a same-unit measurement. VERIFY before asserting "
-                         "— shared tokens do not prove the numbers describe "
-                         "the same quantity.")
+            lines.append("Deterministic heuristic: chunks sharing distinctive "
+                         "vocabulary but disagreeing on a same-unit "
+                         "measurement (cross-front, within-source, or "
+                         "within-chunk target-vs-projection — labelled per "
+                         "item). VERIFY before asserting — shared tokens do "
+                         "not prove the numbers describe the same quantity.")
             lines.append("")
+            _tension_hits = 0
             for t in tensions:
-                sa = self._dossier_quote(t["chunk_a"].text, width=180)
-                sb = self._dossier_quote(t["chunk_b"].text, width=180)
+                sa = t.get("sentence_a") or self._dossier_quote(
+                    t["chunk_a"].text, width=180)
+                sb = t.get("sentence_b") or self._dossier_quote(
+                    t["chunk_b"].text, width=180)
                 if not sa or not sb:
                     continue  # a fragment cannot carry a numeric conflict
                 ka, kb = normalize_claim(sa), normalize_claim(sb)
-                if not ka or not kb or ka in emitted_quotes or kb in emitted_quotes:
+                if not ka or not kb:
                     continue
-                emitted_quotes.update((ka, kb))
+                # Tensions re-emit their sentences even if front evidence
+                # already quoted them (audit dedupes claim+source itself);
+                # kinds are labelled so a within-source pair is never
+                # presented as two sources disagreeing.
+                emitted_quotes.setdefault(ka, "tensions")
+                emitted_quotes.setdefault(kb, "tensions")
+                _emitted_counts["tensions"] = (
+                    _emitted_counts.get("tensions", 0) + 1)
+                _tension_hits += 1
                 vals = ", ".join(f"{u}: {na} vs {nb}"
                                  for u, na, nb in t["conflicts"])
+                _kind_txt = f" [{t['kind']}]" if t.get("kind") else ""
                 lines.append(f'"{sa}" {cite_of(t["chunk_a"])} versus "{sb}" '
-                             f'{cite_of(t["chunk_b"])} — units in tension: {vals}.')
+                             f'{cite_of(t["chunk_b"])} — units in tension: {vals}{_kind_txt}.')
+            if tensions and _tension_hits == 0:
+                lines.append(
+                    f"{len(tensions)} tension candidate(s) surfaced but "
+                    "none was quotable.")
             lines.append("")
         else:
             lines.append("No cross-front numeric tensions detected in the "
@@ -6198,12 +7052,37 @@ class HoardCore:
                     add_quote(snippet,
                               Chunk(text=b["text"],
                                     metadata={"source_url": b["url"]}),
-                              suffix=f" (near fronts {fs}, cosine {sims})")
+                              suffix=f" (near fronts {fs}, cosine {sims})",
+                              kind="bridges")
             lines.append("")
         else:
-            lines.append("No bridge candidates crossed the centroid "
-                         "threshold — widen fronts or hunt more before "
-                         "concluding no bridge exists ([H], not evidence).")
+            _diag = report.get("bridges_diag") or {}
+            _reason = _diag.get("reason")
+            if _reason == "below_threshold":
+                lines.append(
+                    f"No chunk crossed the {_diag.get('threshold', 0.55)} "
+                    f"centroid threshold to ≥2 fronts (best second-front "
+                    f"cosine {_diag.get('best_second_sim')}, pair "
+                    f"{_diag.get('best_pair')}; near-miss band "
+                    f"{_diag.get('near_miss_band', 0)}). Widen fronts or "
+                    "hunt more — [H], not evidence of absence.")
+            elif _reason == "embeddings_unavailable":
+                lines.append("No bridge candidates: embeddings unavailable "
+                             "in this run ([H], not evidence).")
+            elif _reason == "insufficient_stamped_fronts":
+                lines.append(
+                    "No bridge candidates: fewer than 2 fronts have "
+                    f"stamped vectors (stamped per front: "
+                    f"{_diag.get('stamped_per_front')}).")
+            elif _diag.get("post_anchor_filter_dropped"):
+                lines.append(
+                    f"{_diag['post_anchor_filter_dropped']} bridge "
+                    "candidate(s) crossed the threshold but were dropped "
+                    "by the anchor filter.")
+            else:
+                lines.append("No bridge candidates crossed the centroid "
+                             "threshold — widen fronts or hunt more before "
+                             "concluding no bridge exists ([H], not evidence).")
             lines.append("")
 
         lines.append("## Solver brief")
@@ -6221,6 +7100,10 @@ class HoardCore:
                      "`lint --strict`, and `audit` it before presenting.")
         lines.append("")
 
+        report["quotes_emitted"] = _emitted_counts.get("quotes", 0)
+        report["barriers_emitted"] = _emitted_counts.get("barriers", 0)
+        report["tensions_emitted"] = _emitted_counts.get("tensions", 0)
+        report["bridges_emitted"] = _emitted_counts.get("bridges", 0)
         lines.append(self.citation_list(sorted(cite, key=lambda u: cite[u])))
 
         content = "\n".join(lines) + "\n"
@@ -6265,13 +7148,16 @@ class HoardCore:
             "entity_anchors": sorted(entities),
         }
         for label, fq in front_defs:
-            report["fronts"][label] = {"query": fq, "sources": 0, "hunted": []}
+            report["fronts"][label] = {"query": fq, "sources": 0, "hunted": [],
+                                       "attempted": 0, "indexed": 0,
+                                       "cached": 0, "junk": 0, "failed": 0,
+                                       "elapsed_s": 0.0, "quotable_chunks": 0}
 
         refinements = [r.strip() for r in str(
             self.config.get('solve.refinements', '')
             or DEFAULT_SOLVE_REFINEMENTS).split(',') if r.strip()]
 
-        print(f"\n⚔️  SIEGE: {len(front_defs)} fronts x {passes_budget} pass(es) "
+        self._progress_print(f"\n⚔️  SIEGE: {len(front_defs)} fronts x {passes_budget} pass(es) "
               f"x {sources_per_front} sources/front", flush=True)
         for pass_no in range(1, max(1, passes_budget) + 1):
             report["passes_run"] = pass_no
@@ -6279,49 +7165,84 @@ class HoardCore:
                 st = report["fronts"][label]
                 st["sources"] = self._front_source_count(label)
                 if (answer_first and st["sources"] >= saturation
-                        and self._front_satisfied(fq)):
-                    print(f"  [{label}] answer-first: vault already satisfies "
+                        and self._front_satisfied(fq)
+                        and self._recall_front(
+                            fq, recall_n, max_per_source, apply_filter_low,
+                            keep_low, anchors, entities)[1]
+                        ["quotable_chunks"] >= 1):
+                    self._progress_print(f"  [{label}] answer-first: vault already satisfies "
                           "this front; skipping hunt", flush=True)
                     continue
                 hunt_q = fq
                 if pass_no > 1 and refinements:
                     hunt_q = f"{fq} {refinements[(pass_no - 2) % len(refinements)]}"
-                print(f"  [{label}] hunting: {hunt_q!r}", flush=True)
+                self._progress_print(f"  [{label}] hunting: {hunt_q!r}")
+                _t0 = time.monotonic()
                 await self._discover_and_ingest(
                     hunt_q, sources_per_front, strategy, force_refresh=False,
                     extra_meta={"front": label, "front_query": fq})
+                st["elapsed_s"] = st.get("elapsed_s", 0.0) + (
+                    time.monotonic() - _t0)
+                _summ = ((self.last_ingest_report or {}).get("summary")
+                         or {})
+                st["attempted"] = st.get("attempted", 0) + sum(
+                    int(_summ.get(k, 0) or 0) for k in
+                    ("ingested", "cached", "skipped_junk", "failed"))
+                st["indexed"] = st.get("indexed", 0) + int(
+                    _summ.get("ingested", 0) or 0)
+                st["cached"] = st.get("cached", 0) + int(
+                    _summ.get("cached", 0) or 0)
+                st["junk"] = st.get("junk", 0) + int(
+                    _summ.get("skipped_junk", 0) or 0)
+                st["failed"] = st.get("failed", 0) + int(
+                    _summ.get("failed", 0) or 0)
                 st["sources"] = self._front_source_count(label)
                 st["hunted"].append(pass_no)
+            for label, fq in front_defs:
+                _st = report["fronts"][label]
+                if _st["sources"] >= saturation:
+                    _st["quotable_chunks"] = self._recall_front(
+                        fq, recall_n, max_per_source, apply_filter_low,
+                        keep_low, anchors, entities)[1]["quotable_chunks"]
+                else:
+                    _st["quotable_chunks"] = 0
             unsaturated = [label for label in labels
-                           if report["fronts"][label]["sources"] < saturation]
+                           if report["fronts"][label]["sources"] < saturation
+                           or report["fronts"][label].get(
+                               "quotable_chunks", 0) < 1]
             if not unsaturated:
-                print("  every front is saturated; siege holds", flush=True)
+                self._progress_print("  every front is saturated; siege holds")
                 break
-            print(f"  unsaturated fronts after pass {pass_no}: "
+            self._progress_print(f"  unsaturated fronts after pass {pass_no}: "
                   f"{', '.join(unsaturated)}", flush=True)
 
         # RECALL per front over every selected vault.
         by_front: dict[str, list[Chunk]] = {}
         for label, fq in front_defs:
-            raw = self._search_across_vaults(fq, limit=recall_n, hybrid=True,
-                                             max_per_source=max_per_source)
-            raw = (raw if (keep_low or not apply_filter_low)
-                   else self._drop_low_confidence(raw))
-            kept, rel_stats = self._filter_front_relevant(raw, fq, anchors,
-                                                           entities)
+            kept, rel_stats = self._recall_front(
+                fq, recall_n, max_per_source, apply_filter_low, keep_low,
+                anchors, entities)
             by_front[label] = kept
             report["relevance"][label] = rel_stats
 
         all_chunks = [c for cs in by_front.values() for c in cs]
         barriers = self._detect_barriers(all_chunks)
-        tensions = self._detect_tensions(by_front)
+        tensions = (self._detect_tensions(by_front)
+                    + self._detect_intra_tensions(by_front))[:12]
         bridge_k = int(self.config.get('solve.bridge_top_k', 8) or 8)
         bridge_t = float(self.config.get('solve.bridge_threshold', 0.55) or 0.55)
-        bridges = [b for b in self._bridge_candidates(labels, bridge_t, bridge_k)
+        _bridge_diag: dict[str, Any] = {}
+        _bridges_raw = self._bridge_candidates(
+            labels, bridge_t, bridge_k, diagnostics=_bridge_diag)
+        bridges = [b for b in _bridges_raw
                    if self._has_anchor(b["text"], anchors)
                    and (not entities or self._has_anchor(b["text"], entities))]
+        _bridge_diag["post_anchor_filter_dropped"] = (
+            len(_bridges_raw) - len(bridges))
+        _bridge_diag["threshold"] = bridge_t
+        report["bridges_diag"] = _bridge_diag
 
-        print(f"\n[3/EMIT] Attack Dossier: {len(barriers)} barrier claim(s), "
+        self._progress_print(f"\n[3/EMIT] Attack Dossier: {len(barriers)} barrier claim(s), "
               f"{len(tensions)} tension(s), {len(bridges)} bridge candidate(s)",
               flush=True)
         dossier_path, _cite = self._write_dossier(
@@ -6333,8 +7254,11 @@ class HoardCore:
         report["tensions"] = len(tensions)
         report["bridges"] = len(bridges)
         report["exit"] = 0 if all(
-            report["fronts"][label]["sources"] >= saturation for label in labels) else 1
-        print(f"\n=== SIEGE DONE. {len(front_defs)} fronts, {report['passes_run']} "
+            report["fronts"][label]["sources"] >= saturation
+            and report["relevance"].get(label, {}).get(
+                "quotable_chunks", 0) >= 1
+            for label in labels) else 1
+        self._progress_print(f"\n=== SIEGE DONE. {len(front_defs)} fronts, {report['passes_run']} "
               f"pass(es) -> {dossier_path}", flush=True)
         return report
 
@@ -6420,20 +7344,22 @@ class HoardCore:
             # verbatim claims. Each fragment tries an all-terms AND match
             # first (tight) and widens to OR only when AND finds nothing.
             seen_rids: set[int] = set()
-            candidates: list[str] = []
 
-            def _probe(match_expr: str | None) -> list[tuple[int, str]]:
+            def _probe(match_expr: str | None) -> Iterator[tuple[int, str]]:
+                # Streaming rows: candidates are confirmed as they stream
+                # past, so a verified claim exits after the FIRST matching
+                # row instead of materializing every candidate first.
                 if not match_expr:
-                    return []
+                    return
                 try:
                     cursor.execute(
                         "SELECT rowid, text FROM chunks_fts "
                         "WHERE chunks_fts MATCH ?",
                         (match_expr,),
                     )
-                    return cursor.fetchall()
                 except sqlite3.OperationalError:
-                    return []
+                    return
+                yield from cursor
 
             for fragment in fragments:
                 if not fragment.strip():
@@ -6479,23 +7405,26 @@ class HoardCore:
                     "WHERE lower(text) LIKE ? ESCAPE '\\'",
                     (f"%{like_fragment}%",)
                 )
-                for rid, raw in cursor.fetchall():
-                    if rid not in seen_rids:
-                        seen_rids.add(rid)
-                        candidates.append(raw)
-                rows = _probe(vault._fts_query(fragment, op="OR"))
-                for rid, raw in rows:
-                    if rid not in seen_rids:
-                        seen_rids.add(rid)
-                        candidates.append(raw)
-            # 1) Verbatim: one normalization per candidate across ALL
-            #    fragments. Known cost, accepted deliberately (v0.16.7): a
-            #    claim composed entirely of common words on a large vault
-            #    still normalizes every candidate row. Correctness of a
-            #    provenance gate outranks its latency.
-            for raw in candidates:
-                if needle in normalize_claim(raw):
-                    return "verified"
+                for rid, raw in cursor:
+                    if rid in seen_rids:
+                        continue
+                    seen_rids.add(rid)
+                    if needle in normalize_claim(raw):
+                        return "verified"
+                for rid, raw in _probe(vault._fts_query(fragment, op="OR")):
+                    if rid in seen_rids:
+                        continue
+                    seen_rids.add(rid)
+                    if needle in normalize_claim(raw):
+                        return "verified"
+            # 1) Verbatim was checked above, streaming: each candidate was
+            #    normalized exactly once as it streamed past (deduped by
+            #    rowid across fragments), and the first hit returned at
+            #    once. A claim composed entirely of common words on a
+            #    large vault still walks every candidate — no LIMIT is
+            #    applied, since truncating could deny a real match — but a
+            #    present claim now exits at its first hit instead of after
+            #    materializing the whole candidate set first.
 
         # 2) FTS5 keyword overlap: build a proper AND-of-phrases MATCH for the
         #    claim and measure the strength of the top hit. "Partial" is only
@@ -6694,10 +7623,17 @@ class HoardCore:
         for unit_text, ln_no in self._logical_lines(lines):
             if not unit_text.strip():
                 continue
-            if self._is_links_heading(unit_text):
-                in_links = True
-                continue
-            if in_links:
+            if re.match(r"^#{1,6}\s", unit_text.lstrip()):
+                # Mirror _extract_source_links: ANY heading resets the
+                # links state — a later non-links heading ENDS the block
+                # and claim scanning resumes, so tags after a mid-document
+                # exact-links heading stay audited (they used to be
+                # silently skipped forever while accuracy reported over
+                # only the checked subset).
+                in_links = self._is_links_heading(unit_text)
+                if in_links:
+                    continue
+            elif in_links:
                 continue
             # Skip backticked spans (e.g. a prose mention of the literal token
             # `` `[V]` ``) so narrative references are not audited as claims.
@@ -6810,11 +7746,18 @@ class HoardCore:
                              "type": kind, "message": message})
 
         used_n: set[str] = set()
+        in_links = False
         for unit_text, ln_no in self._logical_lines(lines):
             if not unit_text.strip():
                 continue
-            if self._is_links_heading(unit_text):
-                break  # everything after the links block is out of scope
+            if re.match(r"^#{1,6}\s", unit_text.lstrip()):
+                # Same reset rule as audit/_extract_source_links: a later
+                # non-links heading ends the block and linting resumes.
+                in_links = self._is_links_heading(unit_text)
+                if in_links:
+                    continue
+            elif in_links:
+                continue
             is_table = unit_text.lstrip().startswith("|")
             is_bullet = bool(re.match(r"^\s*(?:[-*+]|\d+[.)])\s+", unit_text))
             raw_tags = list(re.finditer(
@@ -7008,6 +7951,12 @@ class HoardCore:
         nearest = max(spans, default=(0, ""))[1]
         if nearest and len(normalize_claim(nearest)) >= 24:
             return nearest.strip(" \t.,;:!?’"), True
+        if spans:
+            # A short quote precedes this tag: it IS this tag's (too-short)
+            # target. Do not fall back to the longest quote anywhere in the
+            # line — that may belong to a later tag or sit AFTER this one,
+            # and would audit the wrong passage against this source.
+            return HoardCore._clean_claim_line(cleaned0), False
         return HoardCore._claim_text_from_line(cleaned0)
 
     def _parser_enabled(self, kind: str) -> bool:
@@ -7055,6 +8004,20 @@ class HoardCore:
                 )], {"error": "FETCH_FAILED"}
             raise
 
+        # Sniff-first routing: PDF magic beats the declared type (legs
+        # already return sniffed PDFs as binary; a plugin/stub fetcher may
+        # still hand us text/plain + PDF bytes, or worse, decoded text).
+        _sniff_data = binary or (text.encode("utf-8", "ignore")
+                                 if text else b"")
+        _is_pdf, _has_eof = (_pdf_sniff(_sniff_data) if _sniff_data
+                             else (False, False))
+        _declared_ct = content_type
+        if _is_pdf:
+            content_type = 'application/pdf'
+            if binary is None and text:
+                binary = _sniff_data
+                text = None
+
         # Save binary if applicable
         binary_path = None
         if binary and self.save_binary and content_type not in ['text/html', 'text/plain']:
@@ -7082,9 +8045,25 @@ class HoardCore:
                           "junk_reason": f"http_error_status={status}"}
             )], {"junk": True, "junk_reason": f"http_error_status={status}"}
 
+        # Truncated PDF (magic present, EOF marker missing): a distinct,
+        # retryable failure — never silently parse the partial stream or
+        # collapse it into generic empty_extraction junk.
+        if _is_pdf and not _has_eof:
+            logger.warning(
+                f"Skipping index of {url} (truncated_pdf: missing EOF marker).")
+            return [Chunk(
+                text=f"Truncated PDF (missing EOF marker): {url}",
+                metadata={"source": url, "error": True,
+                          "code": "truncated_pdf"})], {"error": "truncated_pdf"}
+
         # Parse document
         markdown = ""
         parser_meta: dict[str, Any] = {"content_type": content_type}
+        parser_meta["ctype_declared"] = _declared_ct
+        parser_meta["body_bytes"] = len(_sniff_data)
+        parser_meta["kind_sniffed"] = "pdf" if _is_pdf else None
+        if _is_pdf:
+            parser_meta["pdf_has_eof"] = _has_eof
         if extra_meta:
             parser_meta.update(extra_meta)
 
@@ -7116,7 +8095,15 @@ class HoardCore:
 
         # Junk detection: refuse to persist boilerplate / empty extraction.
         # These otherwise pollute the FTS vault with garbage that drowns real results.
-        junk_reason = self._detect_junk(markdown, text, parser_meta, quality_score)
+        junk_reason = self._detect_junk(markdown, quality_score)
+        if junk_reason == "empty_extraction":
+            # Name the actual failure instead of the generic bucket: an
+            # HTML shell served for a .pdf URL, or a parser error.
+            if (urlparse(url).path.lower().endswith(".pdf")
+                    and "text" in _declared_ct):
+                junk_reason = "html_for_pdf"
+            elif parser_meta.get("error"):
+                junk_reason = f"parse_failed:{str(parser_meta['error'])[:60]}"
         if junk_reason:
             logger.warning(f"Skipping index of {url} (junk: {junk_reason}).")
             return [Chunk(
@@ -7164,7 +8151,7 @@ class HoardCore:
         return bad / len(text)
 
     @staticmethod
-    def _detect_junk(markdown: str, raw_text: str | None, parser_meta: dict[str, Any], quality_score: float) -> str | None:
+    def _detect_junk(markdown: str, quality_score: float) -> str | None:
         """Return a reason string if extraction is boilerplate/empty, else None."""
         stripped = markdown.strip()
 
@@ -7241,6 +8228,23 @@ class HoardCore:
     async def _scrape_single(self, url: str, strategy: str, force_refresh: bool) -> list[Chunk]:
         """Scrape a single URL."""
         chunks, meta = await self._process_document(url, strategy, force_refresh)
+        # Per-URL ingest report, same shape _ingest_many publishes: the CLI
+        # exit gate keys on last_ingest_report, and a single scrape that
+        # never set it used to exit 0 even on total fetch failure.
+        if meta.get('cached'):
+            entry: dict[str, Any] = {"status": "cached", "chunks": None}
+        elif meta.get('junk'):
+            entry = {"status": "skipped_junk",
+                     "reason": str(meta.get('junk_reason') or 'junk')}
+        elif meta.get('error') or (chunks and chunks[0].metadata.get('error')):
+            entry = {"status": "failed",
+                     "reason": str(meta.get('error') or 'fetch_error')}
+        else:
+            entry = {"status": "ingested", "chunks": len(chunks)}
+        self.last_ingest_report = {
+            "urls": {url: entry},
+            "summary": _summarize_ingest_ledger({url: entry}),
+        }
         if meta.get('cached'):
             # Cache hit: the pipeline fetches nothing, so serve the vaulted
             # chunks back to the caller instead of an empty result.
@@ -7299,7 +8303,10 @@ class HoardCore:
                     return chunks
                 except Exception as e:
                     logger.error(f"Failed to crawl {single_url}: {e}")
-                    crawl_ledger[single_url] = f"error:{e}"
+                    if str(e) == "SSRF_BLOCKED":
+                        crawl_ledger[single_url] = "ssrf_blocked"
+                    else:
+                        crawl_ledger[single_url] = f"error:{e}"
                     return []
 
         tasks = [_crawl_one(u) for u in discovered_urls]
@@ -7326,6 +8333,29 @@ class HoardCore:
                 sum(1 for s in crawl_ledger.values() if s == "ok"),
                 len(discovered_urls),
             )
+
+        # Publish the same per-URL ingest report shape _ingest_many uses, so
+        # the CLI exit gate can fail a zero-content crawl (and pass a partial
+        # one) instead of falling through to exit 0.
+        report_urls: dict[str, dict[str, Any]] = {}
+        for u, state in crawl_ledger.items():
+            if state == "ok":
+                report_urls[u] = {"status": "ingested", "chunks": None}
+            elif state == "cached":
+                report_urls[u] = {"status": "cached", "chunks": None}
+            elif state == "ssrf_blocked":
+                report_urls[u] = {"status": "failed", "reason": "SSRF_BLOCKED",
+                                  "security_refusal": True}
+            elif state == "empty" or state.startswith("error:"):
+                report_urls[u] = {"status": "failed", "reason": state}
+            else:  # robots_disallowed and junk_reason verdicts
+                report_urls[u] = {"status": "skipped_junk", "reason": state}
+        self.last_ingest_report = {
+            "urls": report_urls,
+            "summary": _summarize_ingest_ledger(report_urls),
+            "security_refusal": any(e.get("security_refusal")
+                                    for e in report_urls.values()),
+        }
 
         return all_chunks
 
@@ -7375,6 +8405,13 @@ class HoardCore:
             limit = (max_results if max_results > 0
                      else self.config.get('indexer.search_limit', 20))
             domain = urlparse(url).netloc or None
+            if domain is None and url and url != "_" and "://" not in url:
+                # Scheme-less positional domain ("example.com"): urlparse
+                # puts it in .path, leaving netloc empty and the search
+                # silently unfiltered.
+                host = url.split("/")[0].strip()
+                if "." in host:
+                    domain = host
             hybrid: bool | None = None
             if mode == 'fast':
                 hybrid = False
@@ -7435,15 +8472,22 @@ class HoardCore:
         total = len(urls)
         started = time.time()
         done = 0
+        phase = "first"
 
         def _progress(state: str, target: str, n_chunks: int | None = None) -> None:
             nonlocal done
+            extra = f" ({n_chunks} chunks)" if n_chunks else ""
+            if phase == "retry":
+                # Retries re-report already-counted URLs; counting them again
+                # overflowed the counter ([ingest 3/2]).
+                print(f"[ingest retry] {state}: {target}{extra}",
+                      file=sys.stderr, flush=True)
+                return
             done += 1
             elapsed = max(1e-6, time.time() - started)
             rate = done / elapsed
             remaining = max(0, total - done)
             eta = int(remaining / rate) if rate > 0 else 0
-            extra = f" ({n_chunks} chunks)" if n_chunks else ""
             print(f"[ingest {done}/{total}] {state}: {target}{extra} "
                   f"— elapsed {int(elapsed)}s, ~{eta}s left", file=sys.stderr, flush=True)
 
@@ -7486,13 +8530,19 @@ class HoardCore:
                     _progress("ok", target, len(chunks))
                 except Exception as e:
                     logger.error(f"Failed to ingest {target}: {e}")
-                    ledger[target] = {
+                    entry: dict[str, Any] = {
                         "status": "failed", "reason": str(e),
                         "error_chunk": {
                             "text": f"Error ingesting {target}: {e}",
                             "metadata": {"source": target, "error": True},
                         },
                     }
+                    # Security refusals keep their identity through the batch
+                    # so the CLI can exit 2 (documented hard-error code)
+                    # instead of flattening them into a generic failure.
+                    if str(e) in ("SSRF_BLOCKED", "PREFLIGHT_ERROR"):
+                        entry["security_refusal"] = True
+                    ledger[target] = entry
                     _progress("FAILED", target)
 
 
@@ -7506,6 +8556,7 @@ class HoardCore:
                          if e.get("status") == "failed"]
         if retry_targets:
             logger.info(f"Retrying {len(retry_targets)} failed ingest URL(s) once.")
+            phase = "retry"
             await asyncio.gather(*[_ingest_one(u) for u in retry_targets],
                                  return_exceptions=True)
             for u in retry_targets:
@@ -7523,6 +8574,8 @@ class HoardCore:
         self.last_ingest_report = {
             "urls": ledger,
             "summary": _summarize_ingest_ledger(ledger),
+            "security_refusal": any(e.get("security_refusal")
+                                    for e in ledger.values()),
         }
         return results
 
@@ -7555,8 +8608,40 @@ class HoardCore:
         self.bus.emit("discovery.completed", query=query,
                       urls=[r.url for r in results])
 
-        # rank-biased ingest: take the top-N results (--limit, else top_rank)
-        targets = [r.url for r in results[:ingest_n]]
+        # Ranked pool: dedupe by URL, drop this run's negative cache
+        # (junk/failed verdicts from earlier hunts), demote configured
+        # junk-hosts and sequence PDF-path results after plain HTML
+        # (PDFs capped in the first wave — a first wave of four PDFs
+        # starved fronts in the rice probe). Order is preserved within
+        # each group; nothing is excluded outright.
+        _neg = getattr(self, "_discovery_negative", None)
+        if _neg is None:
+            _neg = self._discovery_negative = set()
+        _demote_hosts = [h.strip().lower() for h in str(
+            self.config.get('discovery.demote_hosts',
+                            'researchgate.net') or '').split(',')
+            if h.strip()]
+
+        def _demoted(u: str) -> bool:
+            _host = (urlparse(u).hostname or "").lower()
+            return any(_host == _h or _host.endswith("." + _h)
+                       for _h in _demote_hosts)
+
+        def _is_pdf_url(u: str) -> bool:
+            return urlparse(u).path.lower().endswith(".pdf")
+
+        _seen: set[str] = set()
+        _pool: list[str] = []
+        for r in results:
+            if r.url not in _seen and r.url not in _neg:
+                _seen.add(r.url)
+                _pool.append(r.url)
+        _plain = [u for u in _pool if not _demoted(u) and not _is_pdf_url(u)]
+        _pdfs = [u for u in _pool if _is_pdf_url(u) and not _demoted(u)]
+        _dem = [u for u in _pool if _demoted(u)]
+        _pdf_cap = (ingest_n + 1) // 2
+        ranked = _plain + _pdfs[:_pdf_cap] + _pdfs[_pdf_cap:] + _dem
+        targets = ranked[:ingest_n]
         summary = [{
             "text": f"[discovery] top {len(targets)} URLs for {query!r}",
             "metadata": {
@@ -7567,6 +8652,48 @@ class HoardCore:
 
         ingested = await self._ingest_many(targets, strategy, force_refresh,
                                            extra_meta=extra_meta)
+        if self.last_ingest_report is None:
+            # No ledger published (stubbed ingest in tests): the wave
+            # accounting below has nothing to key on — first wave stands.
+            return summary + ingested
+        # Wave backfill: replace failed/junk slots from the ranked pool
+        # until ingest_n fresh ingests land (front hunts) or ingest_n
+        # served (ingested+cached) land (plain discovery). Cache hits
+        # earn no front stamp, so front hunts count fresh ingests only.
+        _front_hunt = bool(extra_meta and extra_meta.get("front"))
+        _summ0 = ((self.last_ingest_report or {}).get("summary") or {})
+        _fresh = int(_summ0.get("ingested", 0) or 0)
+        _served = _fresh + int(_summ0.get("cached", 0) or 0)
+        for _u, _e in ((self.last_ingest_report or {}).get("urls")
+                       or {}).items():
+            if _e.get("status") in ("skipped_junk", "failed"):
+                _neg.add(_u)
+        _idx = len(targets)
+        _waves = 0
+        while _idx < len(ranked) and _waves < 3:
+            _have = _fresh if _front_hunt else _served
+            if _have >= ingest_n:
+                break
+            _next = ranked[_idx:_idx + (ingest_n - _have)]
+            if not _next:
+                break
+            _idx += len(_next)
+            _waves += 1
+            _rep_before = self.last_ingest_report
+            _more = await self._ingest_many(_next, strategy, force_refresh,
+                                            extra_meta=extra_meta)
+            ingested = ingested + _more
+            if self.last_ingest_report is _rep_before:
+                break  # stubbed ingest published no new ledger: stop
+            _summ2 = ((self.last_ingest_report or {}).get("summary")
+                      or {})
+            _fresh += int(_summ2.get("ingested", 0) or 0)
+            _served += (int(_summ2.get("ingested", 0) or 0)
+                        + int(_summ2.get("cached", 0) or 0))
+            for _u, _e in ((self.last_ingest_report or {}).get("urls")
+                           or {}).items():
+                if _e.get("status") in ("skipped_junk", "failed"):
+                    _neg.add(_u)
         return summary + ingested
 
 # =============================================================================
@@ -7658,7 +8785,7 @@ _EXAMPLES = (
     "  python hoardcore.py _ --action scrape --urls 'u1,u2'\n"
     "  python hoardcore.py _ --action discover --query 'negros renewable energy' --limit 5\n"
     "  python hoardcore.py _ --action research --query 'how does bokashi compost' --discover 5 --recall 6\n"
-    "  python hoardcore.py _ --action research --query 'negros economy' --out artifacts/report.md\n"
+    "  python hoardcore.py _ --action research --query 'negros economy'  # grounding auto-files under artifacts/YYYY-MM-DD/grounding/; pass --out only inside artifacts/<day>/\n"
     "  python hoardcore.py _ --action research --query 'sleep research' --vault sleep\n"
     "  python hoardcore.py _ --action verify --claim 'the Epoch doubling time is 6 months'\n"
     "  python hoardcore.py _ --action verify --claim '500-2000 stars' --hint  # nearest-vault coaching\n"
@@ -7712,14 +8839,155 @@ _ACTION_EXAMPLE = {
     "lint": "hoardcore lint artifacts/report.md",
     "local": "hoardcore local",
     "export": "hoardcore export backup.jsonl",
+    "check": "hoardcore check",
+    "stats": "hoardcore stats",
+    "prune": "hoardcore prune",
 }
 
+_ACTION_HELP: dict[str, tuple[str, str, list[str], str]] = {
+    "scrape": ("Fetch and index one URL (or an explicit --urls batch).",
+               "URL or --urls",
+               ["--urls", "--strategy", "--force", "--vault", "--json",
+                "--config", "--preview-chars"],
+               "0 ingested/cached · 1 nothing retrievable · 2 hard error"),
+    "crawl": ("Ingest a whole site via sitemap/robots, or an explicit "
+              "--urls batch.",
+              "URL or --urls",
+              ["--urls", "--strategy", "--force", "--vault", "--json",
+               "--config", "--preview-chars"],
+              "0 ingested/cached · 1 nothing retrievable · 2 hard error"),
+    "ingest": ("Index explicit URLs into the primary vault.",
+               "--urls",
+               ["--urls", "--strategy", "--force", "--vault", "--json",
+                "--config"],
+               "0 ingested/cached · 1 nothing retrievable · 2 hard error"),
+    "search": ("Query the vault (cross-vault with --vault a,b).",
+               "--query",
+               ["--query", "--mode", "--limit", "--vault", "--json",
+                "--config"],
+               "0 always (empty result is legal; read chunks)"),
+    "discover": ("Live web search, then ingest top results (primary only).",
+                 "--query",
+                 ["--query", "--limit", "--strategy", "--vault", "--json",
+                  "--config"],
+                 "0 ≥1 ingested/cached · 1 zero results · 2 hard error"),
+    "research": ("One DISCOVER→INGEST→RECALL→EMIT pass writing a "
+                 "grounding file.",
+                 "--query",
+                 ["--query", "--discover", "--recall", "--out", "--vault",
+                  "--no-answer-first", "--keep-low", "--strategy", "--json",
+                  "--config"],
+                 "0 grounding written · 1 nothing retrieved · 2 usage/hard error"),
+    "solve": ("SIEGE Protocol: decomposed fronts hunted per pass; "
+              "Attack Dossier out.",
+              "--query",
+              ["--query", "--fronts", "--passes", "--discover", "--recall",
+               "--out", "--vault", "--no-answer-first", "--keep-low",
+               "--strategy", "--json", "--config"],
+              "0 all fronts saturated · 1 dossier with open fronts · 2 hard error"),
+    "verify": ("Machine-check a claim verbatim against the vault(s).",
+               "--claim / --claim-file / --claim-list",
+               ["--claim", "--claim-file", "--claim-list", "--hint",
+                "--recall", "--vault", "--json", "--config"],
+               "0 VERIFIED · 1 PARTIAL · 2 UNVERIFIED/usage"),
+    "check": ("Three-phase vault integrity check (counts, hashes, dims).",
+              "—",
+              ["--migrate", "--vault", "--json", "--config"],
+              "0 pass · 1 fail"),
+    "stats": ("Vault summary + confidence probe.",
+              "—",
+              ["--vault", "--json", "--config"],
+              "0"),
+    "audit": ("Audit an artifact's [V#N] chain: verbatim, mapped, "
+              "ingested, in-source.",
+              "--artifact",
+              ["--artifact", "--vault", "--json", "--config"],
+              "0 clean · 1 partial · 2 unverified/unmapped/zero claims"),
+    "lint": ("Static pre-audit authoring checks (no vault queries).",
+             "--artifact",
+             ["--artifact", "--strict", "--json"],
+             "0 clean · 1 strict warnings · 2 errors/usage"),
+    "prune": ("Detect and optionally delete transport-error ghost sources "
+              "(primary vault only).",
+              "— (auto-detect) or --urls",
+              ["--apply", "--urls", "--vault", "--json", "--config"],
+              "0"),
+    "local": ("Ingest files from storage.local_dir (no network).",
+              "— (whole dir) or --path",
+              ["--path", "--list", "--force", "--vault", "--json",
+               "--config"],
+              "0 ok · 2 per-file errors"),
+    "export": ("Stream every vault chunk as JSONL (portability/backup).",
+               "—",
+               ["--out", "--vault", "--config"],
+               "0"),
+}
 
-def _usage_error(message: str, example: str) -> None:
-    """One consistent, actionable usage error (exit 2, no traceback)."""
-    print(f"  ⚠️  {message}", file=sys.stderr)
-    print(f"  Try: {example}", file=sys.stderr)
-    sys.exit(2)
+_HELP_VALUED = {"--claim", "--claim-file", "--claim-list", "--query",
+                "--artifact", "--out", "--vault", "--config", "--fronts",
+                "--urls", "--action", "--strategy", "--mode", "--limit",
+                "--recall", "--discover", "--passes", "--preview-chars",
+                "--log-level"}
+
+
+def _action_help_text(action: str | None) -> str:
+    """Per-action help (interception layer over the one flat parser):
+    global help for None/unknown, else purpose/required/own flags/exits."""
+    parser = _build_parser()
+    if action is None or action not in _ACTION_HELP:
+        return parser.format_help()
+    purpose, required, flags, exits = _ACTION_HELP[action]
+    flag_help: dict[str, str] = {}
+    for _act in parser._actions:
+        for _opt in _act.option_strings:
+            flag_help[_opt] = (_act.help or "").split("\n")[0]
+    lines = [f"HoardCore — {action}", "", purpose,
+             f"Required: {required}", "", "Flags:"]
+    for _f in flags:
+        lines.append(f"  {_f}  {flag_help.get(_f, '')}")
+    lines += ["", f"Exit codes: {exits}",
+              f"Example: {_ACTION_EXAMPLE.get(action, 'hoardcore --help')}"]
+    return "\n".join(lines) + "\n"
+
+
+class _CliExit(Exception):
+    """Internal unwind for CLI exit codes: handlers raise, main()
+    translates to sys.exit exactly once (single exit translator)."""
+
+    def __init__(self, code: int) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+def _cli_fail(args: argparse.Namespace, message: str,
+              payload: dict[str, Any]) -> NoReturn:
+    """Exit 2 on an agent-facing error path. Under --json, stdout carries
+    exactly one JSON document (`action`/`error` + the action's own
+    error-shaped payload) — never a prose-only gap where a machine
+    consumer expects a document; otherwise the human stderr line."""
+    if getattr(args, "json", False):
+        print(json.dumps({"action": getattr(args, "action", None),
+                          "error": message, **payload},
+                         ensure_ascii=False))
+    else:
+        print(f"  ⚠️  {message}", file=sys.stderr)
+    raise _CliExit(2)
+
+
+def _usage_error(message: str, example: str, json_mode: bool = False,
+                 action_name: str | None = None) -> NoReturn:
+    """One consistent, actionable usage error (exit 2, no traceback).
+
+    Under --json the ONLY stdout content is one JSON document (agents
+    parse stdout programmatically; a prose-only error path breaks the
+    contract), otherwise the human stderr lines."""
+    if json_mode:
+        print(json.dumps({"action": action_name, "error": message,
+                          "try": example, "exit": 2}, ensure_ascii=False))
+    else:
+        print(f"  ⚠️  {message}", file=sys.stderr)
+        print(f"  Try: {example}", file=sys.stderr)
+    raise _CliExit(2)
 
 
 def _normalize_argv(argv: list[str]) -> list[str]:
@@ -7732,7 +9000,41 @@ def _normalize_argv(argv: list[str]) -> list[str]:
     """
     if not argv:
         return []
+    # Flag-first globals (`hoardcore --json stats`): if every token before
+    # the action token is a flag (or a valued flag's value), move the
+    # action first so the friendly translation below handles it.
+    _valued_globals = {"--log-level", "--vault", "--config", "--strategy",
+                       "--mode", "--limit", "--recall", "--discover",
+                       "--passes", "--preview-chars", "--action", "--query",
+                       "--claim", "--claim-file", "--claim-list", "--out",
+                       "--fronts", "--path", "--urls", "--artifact",
+                       "--skill-section"}
+    _expect_value = False
+    _action_at: int | None = None
+    for _i, _tok in enumerate(argv):
+        if _expect_value:
+            _expect_value = False
+            continue
+        if _tok in _valued_globals:
+            _expect_value = True
+            continue
+        if _tok.startswith("-"):
+            continue
+        if _tok.lower() in _ACTIONS:
+            _action_at = _i
+        break
+    if _action_at:
+        argv = [argv[_action_at]] + argv[:_action_at] + argv[_action_at + 1:]
     first = argv[0]
+    if first.lower() == "help":
+        _rest = list(argv[1:])
+        if _rest and _rest[0].lower() in _ACTIONS:
+            return ["_", "--action", _rest[0].lower(), "--help", *_rest[1:]]
+        if _rest and not _rest[0].startswith("-"):
+            _usage_error(f"unknown help topic {_rest[0]!r}",
+                         "hoardcore --help",
+                         json_mode="--json" in argv, action_name="unknown")
+        return ["--help", *_rest]
     # URLs, domains, the '_' placeholder and flags are all legacy forms.
     if first == "_" or first.startswith("-") or "/" in first or "." in first:
         return list(argv)
@@ -7740,7 +9042,8 @@ def _normalize_argv(argv: list[str]) -> list[str]:
     if action not in _ACTIONS:
         guess = difflib.get_close_matches(action, _ACTIONS, n=1, cutoff=0.6)
         hint = f" (did you mean '{guess[0]}'?)" if guess else ""
-        _usage_error(f"unknown command {first!r}{hint}", "hoardcore --help")
+        _usage_error(f"unknown command {first!r}{hint}", "hoardcore --help",
+                     json_mode="--json" in argv, action_name="unknown")
     rest = list(argv[1:])
     if action in ("scrape", "crawl"):
         # An optional URL may follow the command; flags may come first.
@@ -7748,6 +9051,12 @@ def _normalize_argv(argv: list[str]) -> list[str]:
             return [rest.pop(0), "--action", action, *rest]
         return ["_", "--action", action, *rest]
     if action in _ACTION_NO_VALUE:
+        if rest and not rest[0].startswith("-"):
+            _usage_error(
+                f"action {action!r} takes no positional argument "
+                f"{rest[0]!r}",
+                _ACTION_EXAMPLE.get(action, "hoardcore --help"),
+                json_mode="--json" in argv, action_name=action)
         return ["_", "--action", action, *rest]
     value: list[str] = []
     while rest and not rest[0].startswith("-"):
@@ -7756,6 +9065,53 @@ def _normalize_argv(argv: list[str]) -> list[str]:
     if value:
         out += [_ACTION_VALUE_FLAG[action], " ".join(value)]
     return out + rest
+
+
+def _slice_skill_text(text: str, names: list[str]) -> tuple[str | None, str | None]:
+    """Slice skill.md by section names (slugs or unique slug tokens).
+
+    Always includes the frontmatter and the Expected Behaviors section;
+    requested sections follow in document order, de-duplicated, each with
+    its subtree (until a heading of equal/higher level). Returns
+    (text, None) or (None, first_unknown_name)."""
+    lines = text.splitlines(True)
+    heads: list[tuple[int, int, str]] = []
+    for i, ln in enumerate(lines):
+        m = re.match(r"^(#{1,6})\s+(.*\S)\s*$", ln)
+        if m:
+            heads.append((i, len(m.group(1)), m.group(2).strip()))
+
+    def _slug(title: str) -> str:
+        return re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
+
+    wanted: set[int] = set()
+    for name in names:
+        n = name.strip().lower()
+        hits = [idx for idx, (_i, _lvl, title) in enumerate(heads)
+                if _slug(title) == n or _slug(title).startswith(n + "-")
+                or n in _slug(title).split("-")]
+        if not hits:
+            return None, name
+        wanted.update(hits)
+    for idx, (_i, _lvl, title) in enumerate(heads):
+        if "expected behaviors" in title.lower():
+            wanted.add(idx)
+            break
+    out: list[str] = []
+    first_head = heads[0][0] if heads else len(lines)
+    out.extend(lines[:first_head])
+    for idx in sorted(wanted):
+        li, lvl, _title = heads[idx]
+        end = len(lines)
+        j = idx + 1
+        while j < len(heads):
+            if heads[j][1] <= lvl:
+                end = heads[j][0]
+                break
+            j += 1
+            end = heads[j][0] if j < len(heads) else len(lines)
+        out.extend(lines[li:end])
+    return "".join(out), None
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -7823,10 +9179,23 @@ def _build_parser() -> argparse.ArgumentParser:
                              "export, the JSONL file to write (default: stdout).")
     parser.add_argument(
         "--json", action="store_true",
-        help="Print machine-readable JSON instead of human output. Supported "
-             "by search (chunk list), stats, verify (verdict/tally), and audit "
-             "(full report). Exit codes are unchanged.",
+        help="Print machine-readable JSON instead of human output; the JSON "
+             "document is the only thing on stdout (progress goes to stderr). "
+             "Supported by every action: search/scrape/crawl/ingest/discover "
+             "(chunk list + ingest ledger), stats, verify (verdict/tally), "
+             "audit (full report), lint (report), check (ok flag), research "
+             "(written path), solve (siege report), prune (per-URL entries), "
+             "local (entries/results), export (JSONL). Exit codes unchanged.",
     )
+    parser.add_argument("--print-skill", action="store_true",
+                        help="Print the agent operating manual (skill.md) "
+                             "shipped with the package and exit.")
+    parser.add_argument("--skill-section", action="append", default=None,
+                        dest="skill_sections", metavar="NAME",
+                        help="With --print-skill: print only the named "
+                             "manual section(s) (slug or slug token, "
+                             "repeatable). Frontmatter and Expected "
+                             "Behaviors are always included.")
     parser.add_argument("--force", action="store_true",
                         help="Bypass the cache and re-fetch.")
     parser.add_argument("--path", default=None, dest="local_path",
@@ -7843,7 +9212,17 @@ def _build_parser() -> argparse.ArgumentParser:
                              "for search. 0 = use the configured default "
                              "(NOT unlimited).")
     parser.add_argument("--vault", default=None, dest="vault_name",
-                        help="Per-topic vault name.")
+                        help="Per-topic vault name, or comma list 'a,b,c': "
+                             "the first is the write primary; the rest are "
+                             "read-only companions fused for search/verify/"
+                             "audit/hint/recall. Prune and check affect the "
+                             "primary vault only.")
+    parser.add_argument("--config", default=None, metavar="PATH",
+                        help="Explicit config file (default: ./hoardcore.toml "
+                             "or $HOARDCORE_CONFIG). A missing explicit "
+                             "file is an error, never auto-created; "
+                             "relative storage paths resolve against its "
+                             "directory.")
     parser.add_argument("--migrate", action="store_true",
                         help="With --action check: rebuild vault at 16 KB pages.")
     parser.add_argument("--mode", choices=["fast", "hybrid"], default=None,
@@ -7916,8 +9295,16 @@ async def main(argv: list[str] | None = None) -> None:
     except KeyboardInterrupt:
         print("\n  ⚠️  interrupted", file=sys.stderr)
         sys.exit(130)
+    except _CliExit as _cli_exit:
+        sys.exit(_cli_exit.code)
     except SystemExit:
         raise
+    except BrokenPipeError:
+        # Downstream closed the pipe (e.g. `export | head -1`): the consumer
+        # got what it wanted; not an error and not a traceback.
+        with suppress(Exception):
+            sys.stdout.close()
+        sys.exit(0)
     except Exception as e:
         logger.exception("Unhandled error during %s", " ".join(argv or []))
         print(f"  ⚠️  unexpected error: {e}", file=sys.stderr)
@@ -7931,388 +9318,389 @@ async def main(argv: list[str] | None = None) -> None:
         await _close_live_fetchers()
 
 
-async def _main_impl(argv: list[str] | None = None) -> None:
-    argv = _normalize_argv(list(argv) if argv is not None else list(sys.argv[1:]))
-    if not argv:
-        print(_QUICKSTART)
-        sys.exit(0)
-    args = _build_parser().parse_args(argv)
-    # Required inputs are checked at the CLI boundary: the engine's own
-    # error chunks are meant for library callers, not for humans at a shell.
-    if args.action in ("search", "discover", "research", "solve") and not args.query:
-        _usage_error(f"--query required for --action {args.action}",
-                     _ACTION_EXAMPLE[args.action])
-    if args.action in ("scrape", "crawl") and args.url == "_" and not args.urls:
-        _usage_error(f"a URL or --urls required for --action {args.action}",
-                     _ACTION_EXAMPLE[args.action])
-    if args.action == "ingest":
-        if not args.urls and args.url != "_":
-            args.urls = args.url  # `hoardcore ingest URL` in legacy form
-        if not args.urls:
-            _usage_error("--urls (or a URL) required for --action ingest",
-                         _ACTION_EXAMPLE["ingest"])
-    if args.action in ("verify", "lint", "audit") and not (
-            getattr(args, "claim", None) or getattr(args, "claim_file", None)
-            or getattr(args, "claim_list", None) or getattr(args, "artifact", None)):
-        need = "artifact" if args.action in ("lint", "audit") else "claim"
-        _usage_error(f"--{need} required for --action {args.action}",
-                     _ACTION_EXAMPLE[args.action])
-    if args.log_level:
-        level = getattr(logging, args.log_level.upper(), logging.INFO)
-        logging.getLogger().setLevel(level)
-        logger.setLevel(level)
-    url = args.url
-    action = args.action
-    strategy = args.strategy
-    query = args.query
+async def _action_research(args: argparse.Namespace,
+                           scraper: HoardCore) -> None:
+    if not args.query:
+        print("  ⚠️  --query required for --action research", file=sys.stderr)
+        raise _CliExit(2)
+    try:
+        written = await scraper.research(args.query, out_path=args.out_path,
+                                         discover=args.discover if args.discover is not None else 5, recall=args.recall,
+                                         strategy=args.strategy,
+                                         answer_first=not args.no_answer_first,
+                                         keep_low=args.keep_low)
+    finally:
+        fetcher = getattr(scraper, "fetcher", None)
+        if fetcher is not None:
+            await fetcher.close_solver_session()
+    # A path outside the artifacts dir is honoured as asked, but say so: it
+    # is NOT day-foldered, and a later run's organize_artifacts_by_day will
+    # re-home it, silently invalidating the path the caller is holding.
+    if written and not os.path.abspath(written).startswith(
+            os.path.abspath(scraper.artifacts_dir) + os.sep):
+        print(f"  ⚠️  Artifact written OUTSIDE {scraper.artifacts_dir}/: "
+              f"{os.path.abspath(written)}", file=sys.stderr)
+        print("     It is not day-foldered, and a later run may move it into "
+              "a day folder. Use a path inside the artifacts dir to keep it "
+              "stable.", file=sys.stderr)
+    if args.json:
+        print(json.dumps({"action": "research", "written": bool(written),
+                          "path": written}, ensure_ascii=False))
+    raise _CliExit(0 if written else 1)
+
+async def _action_solve(args: argparse.Namespace,
+                        scraper: HoardCore) -> None:
+    if not args.query:
+        print("  ⚠️  --query required for --action solve", file=sys.stderr)
+        raise _CliExit(2)
+    try:
+        report = await scraper.solve_task(
+            args.query, fronts_arg=args.fronts, passes=args.passes,
+            discover=args.discover, recall=args.recall, strategy=args.strategy,
+            out_path=args.out_path, keep_low=args.keep_low,
+            answer_first=not args.no_answer_first)
+    finally:
+        fetcher = getattr(scraper, "fetcher", None)
+        if fetcher is not None:
+            await fetcher.close_solver_session()
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False))
+    # Exit: 0 every front saturated; 1 dossier written but open fronts
+    # remain (honest partial success); 2 = hard errors handled above.
+    raise _CliExit(report["exit"])
+
+def _action_verify(args: argparse.Namespace,
+                 scraper: HoardCore) -> None:
     claim = args.claim
-    force_refresh = args.force
-    urls: list[str] | None = (
-        [u for u in re.split(r'[,\s]+', args.urls.strip()) if u]
-        if args.urls else None
-    )
-    max_results = args.limit
-    discover = args.discover
-    recall = args.recall
-    out_path = args.out_path
-    vault_name = args.vault_name
-    migrate_page_size = args.migrate
-    mode = args.mode
-
-    # --vault accepts a comma/space list ("career,negros_ai_jobs"); the first
-    # name is the primary (write) vault and the rest are read-only companions.
-    vault_names = ([n for n in re.split(r"[,\s]+", vault_name) if n]
-                   if vault_name else None)
-    scraper = HoardCore(vault_names or None)
-    # --parallel overrides config indexer.parallel for this run only (in-memory,
-    # never written to hoardcore.toml). Read after engine construction so the
-    # per-run override is authoritative.
-    if args.parallel is not None:
-        scraper.config._config.setdefault("indexer", {})["parallel"] = args.parallel
-    # Machine-readable contract: with --json (or an export streamed to stdout)
-    # the JSON is the ONLY stdout content — no banner, no vault preamble.
-    quiet = bool(getattr(args, "json", False)) or (action == "export" and not out_path)
-    organized = scraper.organize_artifacts_by_day()
-    if not quiet:
-        print(f"\n🚀 HoardCore v{__version__}: Action={action}, URL={url}, Strategy={strategy or 'default'}")
-        if organized:
-            print(f"   📂 Organized {len(organized)} artifact(s) into day folders")
-        vaults = getattr(scraper, 'vaults', None) or [scraper.vault]
-        vault_label = ", ".join(getattr(v, 'vault_name', None) or '(default)' for v in vaults)
-        print(f"   📁 Vault: {scraper.vault.root_dir}/vault.db"
-              + (f" + {len(vaults) - 1} read-only companion(s) [{vault_label}]"
-                 if len(vaults) > 1 else "")
-              + f" | 🏛 Artifacts: {scraper.artifacts_dir}/")
-        if len(vaults) > 1:
-            print(f"   ⚠️  Cross-vault recall pools {len(vaults)} vault(s) [{vault_label}] — "
-                  "only combine one coherent context; drop off-topic hits at recall "
-                  "(each chunk is tagged | vault <name>).")
-
-    if action == "research":
-        if not query:
-            print("  ⚠️  --query required for --action research", file=sys.stderr)
-            sys.exit(2)
+    if args.claim_list and (args.claim or args.claim_file):
+        _cli_fail(args, "--claim-list cannot be combined with "
+                  "--claim/--claim-file",
+                  {"mode": "claim_list", "total": 0, "accuracy": 0.0,
+                   "tally": {"verified": 0, "partial": 0,
+                             "unverified": 0}, "claims": []})
+    if args.claim and args.claim_file:
+        _cli_fail(args, "--claim cannot be combined with --claim-file",
+                  {"mode": "claim", "verdict": "unverified"})
+    if args.claim_list:
         try:
-            written = await scraper.research(query, out_path=out_path,
-                                             discover=discover if discover is not None else 5, recall=recall,
-                                             strategy=strategy,
-                                             answer_first=not args.no_answer_first,
-                                             keep_low=args.keep_low)
-        finally:
-            fetcher = getattr(scraper, "fetcher", None)
-            if fetcher is not None:
-                await fetcher.close_solver_session()
-        # A path outside the artifacts dir is honoured as asked, but say so: it
-        # is NOT day-foldered, and a later run's organize_artifacts_by_day will
-        # re-home it, silently invalidating the path the caller is holding.
-        if written and not os.path.abspath(written).startswith(
-                os.path.abspath(scraper.artifacts_dir) + os.sep):
-            print(f"  ⚠️  Artifact written OUTSIDE {scraper.artifacts_dir}/: "
-                  f"{os.path.abspath(written)}", file=sys.stderr)
-            print("     It is not day-foldered, and a later run may move it into "
-                  "a day folder. Use a path inside the artifacts dir to keep it "
-                  "stable.", file=sys.stderr)
-        sys.exit(0 if written else 1)
-
-    if action == "solve":
-        if not query:
-            print("  ⚠️  --query required for --action solve", file=sys.stderr)
-            sys.exit(2)
-        try:
-            report = await scraper.solve_task(
-                query, fronts_arg=args.fronts, passes=args.passes,
-                discover=discover, recall=recall, strategy=strategy,
-                out_path=out_path, keep_low=args.keep_low,
-                answer_first=not args.no_answer_first)
-        finally:
-            fetcher = getattr(scraper, "fetcher", None)
-            if fetcher is not None:
-                await fetcher.close_solver_session()
+            with open(args.claim_list, encoding="utf-8") as cf:
+                claims = [ln.strip() for ln in cf.read().splitlines()
+                          if ln.strip() and not ln.strip().startswith("#")]
+        except OSError as e:
+            _cli_fail(args, f"cannot read --claim-list: {e}",
+                      {"mode": "claim_list", "total": 0, "accuracy": 0.0,
+                       "tally": {"verified": 0, "partial": 0,
+                                 "unverified": 0}, "claims": []})
+        if not claims:
+            _cli_fail(args, "--claim-list contains no claims",
+                      {"mode": "claim_list", "total": 0, "accuracy": 0.0,
+                       "tally": {"verified": 0, "partial": 0,
+                                 "unverified": 0}, "claims": []})
+        tally: dict[str, int] = {"verified": 0, "partial": 0, "unverified": 0}
         if args.json:
-            print(json.dumps(report, ensure_ascii=False))
-        # Exit: 0 every front saturated; 1 dossier written but open fronts
-        # remain (honest partial success); 2 = hard errors handled above.
-        sys.exit(report["exit"])
-
-    if action == "verify":
-        claim = args.claim
-        if args.claim_list and (args.claim or args.claim_file):
-            print("  ⚠️  --claim-list cannot be combined with --claim/--claim-file",
-                  file=sys.stderr)
-            sys.exit(2)
-        if args.claim_list:
-            try:
-                with open(args.claim_list, encoding="utf-8") as cf:
-                    claims = [ln.strip() for ln in cf.read().splitlines()
-                              if ln.strip() and not ln.strip().startswith("#")]
-            except OSError as e:
-                print(f"  ⚠️  cannot read --claim-list: {e}", file=sys.stderr)
-                sys.exit(2)
-            if not claims:
-                print("  ⚠️  --claim-list contains no claims", file=sys.stderr)
-                sys.exit(2)
-            tally: dict[str, int] = {"verified": 0, "partial": 0, "unverified": 0}
-            if args.json:
-                claims_out = []
-                for c in claims:
-                    verdict = scraper.verify_claim(c)
-                    tally[verdict] = tally.get(verdict, 0) + 1
-                    claims_out.append({"claim": c, "verdict": verdict})
-                total = len(claims)
-                print(json.dumps({
-                    "mode": "claim_list",
-                    "total": total,
-                    "accuracy": tally["verified"] / total if total else 0.0,
-                    "tally": tally,
-                    "claims": claims_out,
-                }, ensure_ascii=False))
-                sys.exit(2 if tally["unverified"] else (1 if tally["partial"] else 0))
-            print(f"=== Batch verify: {len(claims)} claim(s) ===")
-            for i, c in enumerate(claims, 1):
-                result = scraper.verify_claim(c)
-                tally[result] = tally.get(result, 0) + 1
-                print(f"[{i:>3}] {result.upper():<11} {c}")
+            claims_out = []
+            for c in claims:
+                verdict = scraper.verify_claim(c)
+                tally[verdict] = tally.get(verdict, 0) + 1
+                claims_out.append({"claim": c, "verdict": verdict})
             total = len(claims)
-            pct = 100.0 * tally["verified"] / total
-            print(f"=== citation accuracy: {tally['verified']}/{total} = {pct:.1f}% "
-                  f"(verified {tally['verified']}, partial {tally['partial']}, "
-                  f"unverified {tally['unverified']}) ===")
-            sys.exit(2 if tally["unverified"] else (1 if tally["partial"] else 0))
-        if args.claim_file:
-            try:
-                with open(args.claim_file, encoding="utf-8") as cf:
-                    claim = cf.read().strip()
-            except OSError as e:
-                print(f"  ⚠️  cannot read --claim-file: {e}", file=sys.stderr)
-                sys.exit(2)
-        if not claim:
-            print("  ⚠️  --claim (or --claim-file) required for --action verify", file=sys.stderr)
-            sys.exit(2)
-        result = scraper.verify_claim(claim)
-        if args.json:
-            hint = (scraper.verify_hint(claim, recall=args.recall or 5)
-                    if args.hint and result != "verified" else None)
             print(json.dumps({
-                "mode": "claim",
-                "claim": claim,
-                "verdict": result,
-                "hint": hint,
+                "mode": "claim_list",
+                "total": total,
+                "accuracy": tally["verified"] / total if total else 0.0,
+                "tally": tally,
+                "claims": claims_out,
             }, ensure_ascii=False))
-            sys.exit(0 if result == "verified" else (1 if result == "partial" else 2))
-        print(f"VERIFY: {result.upper()}")
-        print(f"claim: {claim}")
-        # On denial, coach (--hint): show the nearest vault phrase so the agent
-        # can re-express the claim in the source's own words and re-run (the
-        # exact-phrasing contract), instead of dead-ending.
-        if args.hint and result != "verified":
-            hint = scraper.verify_hint(claim, recall=args.recall or 5)
-            if hint:
-                print(hint)
-        # exit codes: 0=verified, 1=partial, 2=unverified (CI-wireable)
-        sys.exit(0 if result == "verified" else (1 if result == "partial" else 2))
+            raise _CliExit(2 if tally["unverified"] else (1 if tally["partial"] else 0))
+        print(f"=== Batch verify: {len(claims)} claim(s) ===")
+        for i, c in enumerate(claims, 1):
+            result = scraper.verify_claim(c)
+            tally[result] = tally.get(result, 0) + 1
+            print(f"[{i:>3}] {result.upper():<11} {c}")
+        total = len(claims)
+        pct = 100.0 * tally["verified"] / total
+        print(f"=== citation accuracy: {tally['verified']}/{total} = {pct:.1f}% "
+              f"(verified {tally['verified']}, partial {tally['partial']}, "
+              f"unverified {tally['unverified']}) ===")
+        raise _CliExit(2 if tally["unverified"] else (1 if tally["partial"] else 0))
+    if args.claim_file:
+        try:
+            with open(args.claim_file, encoding="utf-8") as cf:
+                claim = cf.read().strip()
+        except OSError as e:
+            _cli_fail(args, f"cannot read --claim-file: {e}",
+                      {"mode": "claim", "verdict": "unverified"})
+    if not claim:
+        _cli_fail(args, "--claim (or --claim-file) required for --action verify",
+                  {"mode": "claim", "verdict": "unverified"})
+    result = scraper.verify_claim(claim)
+    if args.json:
+        hint = (scraper.verify_hint(claim, recall=args.recall or 5)
+                if args.hint and result != "verified" else None)
+        print(json.dumps({
+            "mode": "claim",
+            "claim": claim,
+            "verdict": result,
+            "hint": hint,
+        }, ensure_ascii=False))
+        raise _CliExit(0 if result == "verified" else (1 if result == "partial" else 2))
+    print(f"VERIFY: {result.upper()}")
+    print(f"claim: {claim}")
+    # On denial, coach (--hint): show the nearest vault phrase so the agent
+    # can re-express the claim in the source's own words and re-run (the
+    # exact-phrasing contract), instead of dead-ending.
+    if args.hint and result != "verified":
+        hint = scraper.verify_hint(claim, recall=args.recall or 5)
+        if hint:
+            print(hint)
+    # exit codes: 0=verified, 1=partial, 2=unverified (CI-wireable)
+    raise _CliExit(0 if result == "verified" else (1 if result == "partial" else 2))
 
-    if action == "lint":
-        if not args.artifact:
-            print("  ⚠️  --artifact PATH required for --action lint", file=sys.stderr)
-            sys.exit(2)
-        if not os.path.exists(args.artifact):
-            print(f"  ⚠️  artifact not found: {args.artifact}", file=sys.stderr)
-            sys.exit(2)
-        report = scraper.lint_artifact(args.artifact, strict=bool(getattr(args, "strict", False)))
-        print(f"=== Lint: {report['path']} ===")
-        for f in report["findings"]:
-            print(f"  [{f['severity']:^7}] line {f['line']}: {f['type']} — {f['message']}")
+def _action_lint(args: argparse.Namespace,
+                 scraper: HoardCore) -> None:
+    _lint_err_payload = {"path": args.artifact, "findings": [],
+                         "counts": {"error": 1, "warning": 0},
+                         "strict": bool(getattr(args, "strict", False))}
+    if not args.artifact:
+        _cli_fail(args, "--artifact PATH required for --action lint",
+                  _lint_err_payload)
+    if not os.path.exists(args.artifact):
+        _cli_fail(args, f"artifact not found: {args.artifact}",
+                  _lint_err_payload)
+    report = scraper.lint_artifact(args.artifact, strict=bool(getattr(args, "strict", False)))
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False))
         c = report["counts"]
-        print(f"=== {c.get('error', 0)} error(s), {c.get('warning', 0)} warning(s) "
-              f"(strict={'on' if report['strict'] else 'off'}) ===")
-        sys.exit(2 if c.get("error") else
+        raise _CliExit(2 if c.get("error") else
                  (1 if report["strict"] and c.get("warning") else 0))
+    print(f"=== Lint: {report['path']} ===")
+    for f in report["findings"]:
+        print(f"  [{f['severity']:^7}] line {f['line']}: {f['type']} — {f['message']}")
+    c = report["counts"]
+    print(f"=== {c.get('error', 0)} error(s), {c.get('warning', 0)} warning(s) "
+          f"(strict={'on' if report['strict'] else 'off'}) ===")
+    raise _CliExit(2 if c.get("error") else
+             (1 if report["strict"] and c.get("warning") else 0))
 
-    if action == "prune":
-        apply_changes = bool(getattr(args, "apply", False))
-        prune_targets_input: list[str] = [
-            u for u in re.split(r"[,\s]+", args.urls or "") if u
-        ]
-        for vault in scraper.vaults:
-            targets = list(prune_targets_input)
-            if not prune_targets_input:
-                found = vault.find_transport_error_sources()
-                print(f"=== {vault.vault_name or '(default)'}: "
-                      f"{len(found)} transport-error source(s), "
-                      f"{sum(found.values())} chunk(s) ===")
-                targets = list(found)
-            else:
-                print(f"=== {vault.vault_name or '(default)'} ===")
-            if not targets:
-                print("  nothing to prune.")
-                continue
-            report = vault.prune_urls(targets, dry_run=not apply_changes)
-            mode = "PRUNED" if apply_changes else "DRY-RUN (use --apply)"
-            for r in report:
-                if r["total"] or not prune_targets_input:
-                    print(f"  [{mode}] {r['url']} — {r['total']} row(s)"
-                          + (f", {r['deleted']} deleted" if r["deleted"] else ""))
-        sys.exit(0)
+def _action_prune(args: argparse.Namespace,
+                 scraper: HoardCore) -> None:
+    apply_changes = bool(getattr(args, "apply", False))
+    prune_targets_input: list[str] = [
+        u for u in re.split(r"[,\s]+", args.urls or "") if u
+    ]
+    json_mode = bool(getattr(args, "json", False))
+    # Prune DELETES, so it applies to the primary vault only. Companion
+    # vaults are read-only by contract — a multi-vault `prune --apply`
+    # used to delete from companions a user reasonably believed safe.
+    if len(scraper.vaults) > 1 and not json_mode:
+        print(f"  ⚠️  prune applies to the primary vault only "
+              f"({scraper.vault.vault_name or '(default)'}); "
+              f"{len(scraper.vaults) - 1} read-only companion(s) skipped.")
+    prune_payload: list[dict[str, Any]] = []
+    vault = scraper.vault
+    targets = list(prune_targets_input)
+    if not prune_targets_input:
+        found = vault.find_transport_error_sources()
+        if not json_mode:
+            print(f"=== {vault.vault_name or '(default)'}: "
+                  f"{len(found)} transport-error source(s), "
+                  f"{sum(found.values())} chunk(s) ===")
+        targets = list(found)
+    elif not json_mode:
+        print(f"=== {vault.vault_name or '(default)'} ===")
+    if not targets:
+        if not json_mode:
+            print("  nothing to prune.")
+    else:
+        report = vault.prune_urls(targets, dry_run=not apply_changes)
+        mode = "PRUNED" if apply_changes else "DRY-RUN (use --apply)"
+        for r in report:
+            prune_payload.append({"vault": vault.vault_name, **r})
+            if not json_mode and (r["total"] or not prune_targets_input):
+                print(f"  [{mode}] {r['url']} — {r['total']} row(s)"
+                      + (f", {r['deleted']} deleted" if r["deleted"] else ""))
+    if json_mode:
+        print(json.dumps({"action": "prune", "applied": apply_changes,
+                          "entries": prune_payload}, ensure_ascii=False))
+    raise _CliExit(0)
 
-    if action == "audit":
-        if not args.artifact:
-            print("  ⚠️  --artifact PATH required for --action audit", file=sys.stderr)
-            sys.exit(2)
-        if not os.path.exists(args.artifact):
-            print(f"  ⚠️  artifact not found: {args.artifact}", file=sys.stderr)
-            sys.exit(2)
-        audit = scraper.audit_artifact(args.artifact)
-        if args.json:
-            print(json.dumps(audit, ensure_ascii=False))
-            bad_map = bool(audit["unmapped"] or audit["not_ingested"] or audit["not_in_source"])
-            c = audit["counts"]
-            sys.exit(2 if (c["unverified"] or bad_map) else (1 if c["partial"] else 0))
-        print(f"=== Audit: {audit['path']} ===")
-        print(f"Claim chain: {audit['total']} [V] tag(s) analyzed")
-        for i, c in enumerate(audit["claims"], 1):
-            src = f"[V#{c['n']}] " if c["n"] else "[V] "
-            preview = (c["text"] if len(c["text"]) <= 72
-                       else c["text"][:69] + "...")
-            print(f"[{i:>3}] {c['verdict'].upper():<10} {src}{preview}")
-            if c["verdict"] != "verified" and c.get("hint"):
-                for hint_line in c["hint"].splitlines():
-                    print(f"      {hint_line.strip()}")
-        total = audit["total"]
-        acc = audit["accuracy"] * 100.0
-        c = audit["counts"]
-        print(f"=== citation accuracy: {c['verified']}/{total} = {acc:.1f}% "
-              f"(verified {c['verified']}, partial {c['partial']}, "
-              f"unverified {c['unverified']}) ===")
-        if audit["unmapped"]:
-            tags = ", ".join(f"[V#{n}]" for n in audit["unmapped"])
-            print(f"  ✗ Source-link mapping MISSING for {tags}")
-        else:
-            print("  ✓ every [V#N] maps to a Source Link")
-        if audit["not_ingested"]:
-            for n, url in audit["not_ingested"]:
-                print(f"  ✗ [V#{n}] cites {url} — no chunks in the vault")
-        else:
-            print("  ✓ every cited source has chunks in the vault")
-        if audit["not_in_source"]:
-            for n, url, preview in audit["not_in_source"]:
-                print(f"  ✗ [V#{n}] claim not in cited source {url}: {preview[:60]}...")
-        else:
-            print("  ✓ every [V#N] quote is in its cited source")
-        if audit.get("warnings"):
-            for w in audit["warnings"]:
-                print(f"  ⚠ line {w['line']}: {w['tag']} sits on an [H]/[E] "
-                      f"analysis line — move the tag to the verbatim quote "
-                      f"in the body, or demote the line to [E]")
+def _action_audit(args: argparse.Namespace,
+                 scraper: HoardCore) -> None:
+    _audit_err_payload: dict[str, Any] = {
+        "path": args.artifact, "claims": [],
+        "counts": {"verified": 0, "partial": 0, "unverified": 0},
+        "total": 0, "accuracy": 0.0, "unmapped": [],
+        "not_ingested": [], "not_in_source": [], "warnings": []}
+    if not args.artifact:
+        _cli_fail(args, "--artifact PATH required for --action audit",
+                  _audit_err_payload)
+    if not os.path.exists(args.artifact):
+        _cli_fail(args, f"artifact not found: {args.artifact}",
+                  _audit_err_payload)
+    audit = scraper.audit_artifact(args.artifact)
+    if audit["total"] == 0:
+        # A vacuous pass (tagless artifact -> 0.0% over zero claims, all
+        # checks ✓) would green a CI gate on nothing. Refuse it — under
+        # --json as a full audit-shaped document plus the error field.
+        _cli_fail(args, "no [V] claims found to audit — refusing a vacuous pass",
+                  audit)
+    if args.json:
+        print(json.dumps(audit, ensure_ascii=False))
         bad_map = bool(audit["unmapped"] or audit["not_ingested"] or audit["not_in_source"])
-        sys.exit(2 if (c["unverified"] or bad_map) else (1 if c["partial"] else 0))
+        c = audit["counts"]
+        raise _CliExit(2 if (c["unverified"] or bad_map) else (1 if c["partial"] else 0))
+    print(f"=== Audit: {audit['path']} ===")
+    print(f"Claim chain: {audit['total']} [V] tag(s) analyzed")
+    for i, c in enumerate(audit["claims"], 1):
+        src = f"[V#{c['n']}] " if c["n"] else "[V] "
+        preview = (c["text"] if len(c["text"]) <= 72
+                   else c["text"][:69] + "...")
+        print(f"[{i:>3}] {c['verdict'].upper():<10} {src}{preview}")
+        if c["verdict"] != "verified" and c.get("hint"):
+            for hint_line in c["hint"].splitlines():
+                print(f"      {hint_line.strip()}")
+    total = audit["total"]
+    acc = audit["accuracy"] * 100.0
+    c = audit["counts"]
+    print(f"=== citation accuracy: {c['verified']}/{total} = {acc:.1f}% "
+          f"(verified {c['verified']}, partial {c['partial']}, "
+          f"unverified {c['unverified']}) ===")
+    if audit["unmapped"]:
+        tags = ", ".join(f"[V#{n}]" for n in audit["unmapped"])
+        print(f"  ✗ Source-link mapping MISSING for {tags}")
+    else:
+        print("  ✓ every [V#N] maps to a Source Link")
+    if audit["not_ingested"]:
+        for n, url in audit["not_ingested"]:
+            print(f"  ✗ [V#{n}] cites {url} — no chunks in the vault")
+    else:
+        print("  ✓ every cited source has chunks in the vault")
+    if audit["not_in_source"]:
+        for n, url, preview in audit["not_in_source"]:
+            print(f"  ✗ [V#{n}] claim not in cited source {url}: {preview[:60]}...")
+    else:
+        print("  ✓ every [V#N] quote is in its cited source")
+    if audit.get("warnings"):
+        for w in audit["warnings"]:
+            print(f"  ⚠ line {w['line']}: {w['tag']} sits on an [H]/[E] "
+                  f"analysis line — move the tag to the verbatim quote "
+                  f"in the body, or demote the line to [E]")
+    bad_map = bool(audit["unmapped"] or audit["not_ingested"] or audit["not_in_source"])
+    raise _CliExit(2 if (c["unverified"] or bad_map) else (1 if c["partial"] else 0))
 
-    if action == "local":
-        local_dir = scraper.config.get('storage.local_dir', 'local_inputs')
-        relpath = args.local_path or "."
-        if args.list_only:
-            print(f"=== Local scan: {local_dir}/ ({relpath}) ===")
-            entries = scraper.scan_local(relpath)
-            errors = [e for e in entries if "error" in e]
-            if errors:
-                for e in errors:
-                    print(f"  ⚠️  {e['error']}", file=sys.stderr)
-                sys.exit(2)
-            if not entries:
-                print(f"  (no supported files under {relpath!r})")
-            for e in entries:
-                print(f"  {e['path']}  ({e['bytes']} B)")
-            sys.exit(0)
+async def _action_local(args: argparse.Namespace,
+                 scraper: HoardCore) -> None:
+    local_dir = scraper.config.get('storage.local_dir', 'local_inputs')
+    relpath = args.local_path or "."
+    if args.list_only:
+        entries = scraper.scan_local(relpath)
+        errors = [e for e in entries if "error" in e]
+        if args.json:
+            print(json.dumps({"mode": "list", "entries": entries},
+                             ensure_ascii=False))
+            raise _CliExit(2 if errors else 0)
+        print(f"=== Local scan: {local_dir}/ ({relpath}) ===")
+        if errors:
+            for e in errors:
+                print(f"  ⚠️  {e['error']}", file=sys.stderr)
+            raise _CliExit(2) from None
+        if not entries:
+            print(f"  (no supported files under {relpath!r})")
+        for e in entries:
+            print(f"  {e['path']}  ({e['bytes']} B)")
+        raise _CliExit(0)
+    if args.json:
+        results = await scraper.local_ingest(relpath, force_refresh=args.force)
+        print(json.dumps({"mode": "ingest", "results": results},
+                         ensure_ascii=False))
+    else:
         print(f"=== Local ingest: {local_dir}/ ({relpath}) ===")
         results = await scraper.local_ingest(relpath, force_refresh=args.force)
         print(f"✅ Done. Ingested {len(results)} chunks from local files.")
-        # A cached/no-op run (nothing new to index) is a success, not a
-        # failure; only per-file errors fail the gate.
-        had_errors = any(r.get("metadata", {}).get("error") for r in results)
-        sys.exit(2 if had_errors else 0)
+    # A cached/no-op run (nothing new to index) is a success, not a
+    # failure; only per-file errors fail the gate.
+    had_errors = any(r.get("metadata", {}).get("error") for r in results)
+    raise _CliExit(2 if had_errors else 0)
 
-    if action == "check":
-        if migrate_page_size:
-            migrated = scraper.vault.migrate_page_size()
-            print(f"  🔧 Page size: {'migrated to 16 KB' if migrated else 'already at target'}")
-        ok = scraper.vault.verify_vault()
-        sys.exit(0 if ok else 1)
+def _action_check(args: argparse.Namespace,
+                 scraper: HoardCore) -> None:
+    migrate_result: str | None = None
+    if args.migrate:
+        migrate_result = scraper.vault.migrate_page_size()
+    ok = scraper.vault.verify_vault()
+    if args.json:
+        print(json.dumps({"action": "check", "ok": ok,
+                          "migrate": migrate_result}, ensure_ascii=False))
+    elif args.migrate:
+        _msg = {"migrated": "migrated to 16 KB",
+                "already": "already at target",
+                "failed": "FAILED (see log)"}.get(
+                    str(migrate_result), "FAILED (see log)")
+        print(f"  🔧 Page size: {_msg}")
+    raise _CliExit(0 if ok else 1)
 
-    if action == "stats":
-        if args.json:
-            out_stats: list[dict[str, Any]] = []
-            for vault in scraper.vaults:
-                st = vault.stats()
-                try:
-                    st["confidence_probe"] = vault.confidence_distribution()
-                except Exception as e:
-                    logger.debug(f"confidence probe skipped: {e}")
-                    st["confidence_probe"] = None
-                out_stats.append(st)
-            print(json.dumps(out_stats, ensure_ascii=False))
-            sys.exit(0)
+def _action_stats(args: argparse.Namespace,
+                 scraper: HoardCore) -> None:
+    if args.json:
+        out_stats: list[dict[str, Any]] = []
         for vault in scraper.vaults:
-            if len(scraper.vaults) > 1:
-                print(f"\n  === {vault.vault_name or '(default)'} ===")
             st = vault.stats()
-            print(f"  Vault:      {st['vault'] or '(default)'}")
-            print(f"  Sources:    {st['sources']} distinct URLs")
-            print(f"  Versions:   {st['doc_versions']} document rows")
-            print(f"  Chunks:     {st['chunks']}")
-            print(f"  Vectors:    {st['vectors']}")
-            print(f"  Embedding:  {st['mode']}, dim {st['dim']}")
-            print(f"  Conf mode:  {st['conf_mode']}")
-            print(f"  Schema:     v{st['schema_version']} | page {st['page_size']} B")
-            mb = st['db_bytes'] / (1024 * 1024)
-            print(f"  DB size:    {mb:.1f} MiB")
             try:
-                dist = vault.confidence_distribution()
-                if any(dist.values()):
-                    print(f"  Conf probe: high {dist['high']} | medium {dist['medium']} | low {dist['low']} "
-                          "(sampled, set-relative)")
+                st["confidence_probe"] = vault.confidence_distribution()
             except Exception as e:
                 logger.debug(f"confidence probe skipped: {e}")
-        sys.exit(0)
+                st["confidence_probe"] = None
+            out_stats.append(st)
+        print(json.dumps(out_stats, ensure_ascii=False))
+        raise _CliExit(0)
+    for vault in scraper.vaults:
+        if len(scraper.vaults) > 1:
+            print(f"\n  === {vault.vault_name or '(default)'} ===")
+        st = vault.stats()
+        print(f"  Vault:      {st['vault'] or '(default)'}")
+        print(f"  Sources:    {st['sources']} distinct URLs")
+        print(f"  Versions:   {st['doc_versions']} document rows")
+        print(f"  Chunks:     {st['chunks']}")
+        print(f"  Vectors:    {st['vectors']}")
+        print(f"  Embedding:  {st['mode']}, dim {st['dim']}")
+        print(f"  Conf mode:  {st['conf_mode']}")
+        print(f"  Schema:     v{st['schema_version']} | page {st['page_size']} B")
+        mb = st['db_bytes'] / (1024 * 1024)
+        print(f"  DB size:    {mb:.1f} MiB")
+        try:
+            dist = vault.confidence_distribution()
+            if any(dist.values()):
+                print(f"  Conf probe: high {dist['high']} | medium {dist['medium']} | low {dist['low']} "
+                      "(sampled, set-relative)")
+        except Exception as e:
+            logger.debug(f"confidence probe skipped: {e}")
+    raise _CliExit(0)
 
-    if action == "export":
-        # Vault portability: stream every chunk of each selected vault as
-        # JSONL ({"text", "metadata"}). --out writes a file; otherwise the
-        # JSONL goes to stdout (multiple vaults are concatenated in order).
-        if out_path:
-            total = 0
-            with open(out_path, "w", encoding="utf-8") as fh:
-                for vault in scraper.vaults:
-                    total += scraper.export_vault_jsonl(vault, fh)
-            print(f"✅ Exported {total} chunk(s) -> {os.path.abspath(out_path)}")
-        else:
+def _action_export(args: argparse.Namespace,
+                 scraper: HoardCore) -> None:
+    # Vault portability: stream every chunk of each selected vault as
+    # JSONL ({"text", "metadata"}). --out writes a file; otherwise the
+    # JSONL goes to stdout (multiple vaults are concatenated in order).
+    if args.out_path:
+        total = 0
+        with open(args.out_path, "w", encoding="utf-8") as fh:
             for vault in scraper.vaults:
-                scraper.export_vault_jsonl(vault, sys.stdout)
-        sys.exit(0)
+                total += scraper.export_vault_jsonl(vault, fh)
+        print(f"✅ Exported {total} chunk(s) -> {os.path.abspath(args.out_path)}")
+    else:
+        for vault in scraper.vaults:
+            scraper.export_vault_jsonl(vault, sys.stdout)
+    raise _CliExit(0)
 
+async def _action_fetch(args: argparse.Namespace, scraper: HoardCore,
+                        url: str, urls: list[str] | None,
+                        mode: str | None, max_results: int,
+                        force_refresh: bool) -> None:
     try:
         try:
             result = await scraper.fetch(
-                url, action=action, strategy=strategy,
-                query=query, force_refresh=force_refresh,
+                url, action=args.action, strategy=args.strategy,
+                query=args.query, force_refresh=force_refresh,
                 urls=urls,
                 max_results=max_results, mode=mode
             )
@@ -8331,32 +9719,32 @@ async def _main_impl(argv: list[str] | None = None) -> None:
                   "non-http URL).", file=sys.stderr)
             print("  Set network.ssrf_protection=false only for trusted internal "
                   "targets.", file=sys.stderr)
-            sys.exit(2)
+            raise _CliExit(2) from None
         elif marker == "CF_COOKIE_EXPIRED":
             print("  ☁️  Cloudflare challenge not cleared by the current cookie "
                   "string.", file=sys.stderr)
             print("  Update auth.cookie_string in hoardcore.toml (or raise "
                   "network.timeout_seconds) and retry.", file=sys.stderr)
-            sys.exit(2)
+            raise _CliExit(2) from None
         elif marker == "PREFLIGHT_ERROR":
             print("  ⚠️  Pre-flight probe failed (DNS / TLS / timeout) — fetch "
                   "aborted before the chain ran.", file=sys.stderr)
             print("  This is a network fault, NOT an expired cookie. Check "
                   "connectivity or raise network.timeout_seconds.", file=sys.stderr)
-            sys.exit(2)
+            raise _CliExit(2) from None
         elif marker == "FETCH_FAILED":
             print("  ⚠️  Fetch chain exhausted (aiohttp →" +
                   (" curl_cffi →" if CURL_AVAILABLE else "") +
                   " FlareSolverr).", file=sys.stderr)
-            sys.exit(2)
+            raise _CliExit(2) from None
         else:
             print(f"  ⚠️  {e}", file=sys.stderr)
-            sys.exit(2)
+            raise _CliExit(2) from None
 
     if args.json:
         # Machine-readable contract for agents: one JSON document, nothing else
         # on stdout. Ingest/discover runs include the per-URL ledger.
-        payload: dict[str, Any] = {"action": action, "chunks": result}
+        payload: dict[str, Any] = {"action": args.action, "chunks": result}
         report = getattr(scraper, "last_ingest_report", None)
         if report:
             payload["ledger"] = report
@@ -8367,15 +9755,20 @@ async def _main_impl(argv: list[str] | None = None) -> None:
 
         # Preview
         preview_chars = max(0, int(getattr(args, "preview_chars", 300) or 0))
+        _truncated = False
         for i, chunk in enumerate(result[:3]):
             print(f"\n--- CHUNK {i+1} ---")
             print(f"Metadata: {chunk['metadata']}")
             if preview_chars == 0:
                 print(f"Preview: {chunk['text']}")
             else:
+                _truncated = _truncated or len(chunk['text']) > preview_chars
                 preview = (chunk['text'][:preview_chars] + "..."
                            if len(chunk['text']) > preview_chars else chunk['text'])
                 print(f"Preview: {preview}")
+        if _truncated:
+            print(f"\n… truncated at {preview_chars} chars — pass "
+                  "--preview-chars 0 or --json for full text")
 
         if len(result) > 3:
             print(f"\n... and {len(result) - 3} more chunks.")
@@ -8403,17 +9796,213 @@ async def _main_impl(argv: list[str] | None = None) -> None:
     # source ingested or served from cache; 1 = every URL failed or nothing
     # was retrievable; 2 = hard error, handled above). Search returns 0 even
     # for an empty result set — "no match" is a legal answer, visible in JSON.
-    if action == "discover" and result and all(
+    if args.action == "discover" and result and all(
             c.get("metadata", {}).get("error") for c in result):
-        sys.exit(1)
+        raise _CliExit(1)
     ingest_report = getattr(scraper, "last_ingest_report", None)
-    if ingest_report and action in ("ingest", "discover", "scrape", "crawl"):
+    if ingest_report and args.action in ("ingest", "discover", "scrape", "crawl"):
+        if ingest_report.get("security_refusal"):
+            print("  ⛔ SSRF/preflight guard refused at least one target "
+                  "(see ledger).", file=sys.stderr)
+            raise _CliExit(2) from None
         summ = ingest_report.get("summary", {})
-        if summ.get("failed", 0):
-            sys.exit(1)
+        # Partial success is success: exit 0 when at least one source was
+        # ingested or served from cache (the documented contract); 1 only
+        # when nothing at all was retrievable.
         if not summ.get("ingested", 0) and not summ.get("cached", 0):
-            sys.exit(1)
-    sys.exit(0)
+            raise _CliExit(1)
+    raise _CliExit(0)
+
+
+async def _main_impl(argv: list[str] | None = None) -> None:
+    argv = _normalize_argv(list(argv) if argv is not None else list(sys.argv[1:]))
+    if not argv:
+        print(_QUICKSTART)
+        raise _CliExit(0)
+    _help_idx = next(
+        (i for i, tok in enumerate(argv)
+         if tok in ("-h", "--help")
+         and (i == 0 or argv[i - 1] not in _HELP_VALUED)), None)
+    if _help_idx is not None:
+        _help_action = None
+        if "--action" in argv:
+            _hai = argv.index("--action")
+            if _hai + 1 < len(argv) and argv[_hai + 1] in _ACTIONS:
+                _help_action = argv[_hai + 1]
+        print(_action_help_text(_help_action), end="")
+        raise _CliExit(0)
+    try:
+        args = _build_parser().parse_args(argv)
+    except SystemExit as _parse_exit:
+        # Argparse failures (unknown flag, bad choice) exit 2 with usage on
+        # stderr; under --json stdout must still carry exactly one JSON
+        # document so agent consumers never face a prose-only error path.
+        if _parse_exit.code == 2 and "--json" in argv:
+            _act: str | None = None
+            if "--action" in argv:
+                _ai = argv.index("--action")
+                if _ai + 1 < len(argv):
+                    _act = argv[_ai + 1]
+            if _act is None:
+                _act = next((t for t in argv if t in _ACTIONS), None)
+            print(json.dumps({"action": _act, "error": "invalid arguments",
+                              "try": "hoardcore --help", "exit": 2},
+                             ensure_ascii=False))
+        raise
+    if getattr(args, "print_skill", False) or getattr(args, "skill_sections", None):
+        # skill.md ships with the package: next to this module in a source
+        # checkout, and at <prefix>/share/hoardcore/skill.md when pip
+        # installed (see [tool.setuptools.data-files] in pyproject.toml).
+        # Print it verbatim (or the requested sections) and exit — handled
+        # before required-input checks so the bare flag works.
+        _here = os.path.dirname(os.path.abspath(__file__))
+        _candidates = [
+            os.path.join(_here, "skill.md"),
+            os.path.join(sys.prefix, "share", "hoardcore", "skill.md"),
+        ]
+        _skill_text: str | None = None
+        for _skill_path in _candidates:
+            try:
+                with open(_skill_path, encoding="utf-8") as _fh:
+                    _skill_text = _fh.read()
+                break
+            except OSError:
+                continue
+        if _skill_text is None:
+            print(f"  ⚠️  skill manual not found (looked in {_candidates}); "
+                  "see https://github.com/jjjarder/HoardCore", file=sys.stderr)
+            raise _CliExit(2)
+        _requested = getattr(args, "skill_sections", None)
+        if _requested:
+            _sliced, _bad = _slice_skill_text(_skill_text, _requested)
+            if _sliced is None:
+                _usage_error(f"unknown skill section {_bad!r}",
+                             "hoardcore --print-skill",
+                             json_mode=bool(getattr(args, "json", False)),
+                             action_name="print-skill")
+            _skill_text = _sliced
+        sys.stdout.write(_skill_text)
+        raise _CliExit(0)
+    # Required inputs are checked at the CLI boundary: the engine's own
+    # error chunks are meant for library callers, not for humans at a shell.
+    if args.action in ("search", "discover", "research", "solve") and not args.query:
+        _usage_error(f"--query required for --action {args.action}",
+                     _ACTION_EXAMPLE[args.action],
+                     json_mode=bool(getattr(args, "json", False)),
+                     action_name=args.action)
+    if args.action in ("scrape", "crawl") and args.url == "_" and not args.urls:
+        _usage_error(f"a URL or --urls required for --action {args.action}",
+                     _ACTION_EXAMPLE[args.action],
+                     json_mode=bool(getattr(args, "json", False)),
+                     action_name=args.action)
+    if args.action == "ingest":
+        if not args.urls and args.url != "_":
+            args.urls = args.url  # `hoardcore ingest URL` in legacy form
+        if not args.urls:
+            _usage_error("--urls (or a URL) required for --action ingest",
+                         _ACTION_EXAMPLE["ingest"],
+                         json_mode=bool(getattr(args, "json", False)),
+                         action_name=args.action)
+    if args.action in ("verify", "lint", "audit") and not (
+            getattr(args, "claim", None) or getattr(args, "claim_file", None)
+            or getattr(args, "claim_list", None) or getattr(args, "artifact", None)):
+        need = "artifact" if args.action in ("lint", "audit") else "claim"
+        _usage_error(f"--{need} required for --action {args.action}",
+                     _ACTION_EXAMPLE[args.action],
+                     json_mode=bool(getattr(args, "json", False)),
+                     action_name=args.action)
+    if args.log_level:
+        level = getattr(logging, args.log_level.upper(), logging.INFO)
+        logging.getLogger().setLevel(level)
+        logger.setLevel(level)
+    url = args.url
+    action = args.action
+    strategy = args.strategy
+    force_refresh = args.force
+    urls: list[str] | None = (
+        [u for u in re.split(r'[,\s]+', args.urls.strip()) if u]
+        if args.urls else None
+    )
+    max_results = args.limit
+    out_path = args.out_path
+    vault_name = args.vault_name
+    mode = args.mode
+
+    # --vault accepts a comma/space list ("career,negros_ai_jobs"); the first
+    # name is the primary (write) vault and the rest are read-only companions.
+    vault_names = ([n for n in re.split(r"[,\s]+", vault_name) if n]
+                   if vault_name else None)
+    # Read-only actions must not mutate vaults/artifacts merely by opening
+    # them: no backfills on the primary vault, no day-folder reorganization.
+    _READ_ONLY_ACTIONS = {"search", "verify", "audit", "lint", "stats",
+                          "check", "export"}
+    if getattr(args, "config", None) and not os.path.exists(args.config):
+        _cli_fail(args, f"--config file not found: {args.config}",
+                  {"path": args.config})
+    scraper = HoardCore(vault_names or None,
+                        backfill=action not in _READ_ONLY_ACTIONS,
+                        config_path=getattr(args, "config", None))
+    # --parallel overrides config indexer.parallel for this run only (in-memory,
+    # never written to hoardcore.toml). Read after engine construction so the
+    # per-run override is authoritative.
+    if args.parallel is not None:
+        scraper.config._config.setdefault("indexer", {})["parallel"] = args.parallel
+    # --json purity: research/solve progress chatter moves to stderr so the
+    # JSON document is the only thing on stdout.
+    if getattr(args, "json", False) and action in ("solve", "research"):
+        scraper.progress_to_stderr = True
+    # Machine-readable contract: with --json (or an export streamed to stdout)
+    # the JSON is the ONLY stdout content — no banner, no vault preamble.
+    # --log-level error also quiets the banner preamble (a print, not a log
+    # record — the documented noise knob used to control only half the noise).
+    quiet = (bool(getattr(args, "json", False))
+             or (action == "export" and not out_path)
+             or (args.log_level
+                 and args.log_level.lower() in ("warning", "error"))
+             or not getattr(sys.stdout, "isatty", lambda: False)())
+    # Day-folder reorganization moves files: a write-side housekeeping step
+    # that must never run underneath a read (linting/auditing a flat
+    # artifact by its given path used to move it first, then report it
+    # "not found").
+    organized = ([] if action in _READ_ONLY_ACTIONS
+                 else scraper.organize_artifacts_by_day())
+    if not quiet:
+        print(f"\n🚀 HoardCore v{__version__}: Action={action}, URL={url}, Strategy={strategy or 'default'}")
+        if organized:
+            print(f"   📂 Organized {len(organized)} artifact(s) into day folders")
+        vaults = getattr(scraper, 'vaults', None) or [scraper.vault]
+        vault_label = ", ".join(getattr(v, 'vault_name', None) or '(default)' for v in vaults)
+        print(f"   📁 Vault: {scraper.vault.root_dir}/vault.db"
+              + (f" + {len(vaults) - 1} read-only companion(s) [{vault_label}]"
+                 if len(vaults) > 1 else "")
+              + f" | 🏛 Artifacts: {scraper.artifacts_dir}/")
+        if len(vaults) > 1:
+            print(f"   ⚠️  Cross-vault recall pools {len(vaults)} vault(s) [{vault_label}] — "
+                  "only combine one coherent context; drop off-topic hits at recall "
+                  "(each chunk is tagged | vault <name>).")
+
+    if action == "research":
+        await _action_research(args, scraper)
+    if action == "solve":
+        await _action_solve(args, scraper)
+    if action == "verify":
+        _action_verify(args, scraper)
+    if action == "lint":
+        _action_lint(args, scraper)
+    if action == "prune":
+        _action_prune(args, scraper)
+    if action == "audit":
+        _action_audit(args, scraper)
+    if action == "local":
+        await _action_local(args, scraper)
+    if action == "check":
+        _action_check(args, scraper)
+    if action == "stats":
+        _action_stats(args, scraper)
+    if action == "export":
+        _action_export(args, scraper)
+    await _action_fetch(args, scraper, url, urls, mode,
+                        max_results, force_refresh)
 
 if __name__ == "__main__":
     asyncio.run(main())

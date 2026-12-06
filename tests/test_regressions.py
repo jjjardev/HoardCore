@@ -174,7 +174,7 @@ def test_verify_claim_gets_recall_depth_wired(tmp_path, monkeypatch):
     captured = {}
 
     class _FakeHC:
-        def __init__(self, vault_name=None):
+        def __init__(self, vault_name=None, **_kwargs):
             pass
 
         @property

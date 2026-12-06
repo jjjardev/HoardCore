@@ -9,26 +9,11 @@
 import asyncio
 
 import hoardcore as hc
-from tests.conftest import TempConfig
+from tests.conftest import FakeResp, TempConfig
 
 # --------------------------------------------------------------------------
 # 1. Sitemap index recursion
 # --------------------------------------------------------------------------
-
-class _FakeResp:
-    def __init__(self, status, body):
-        self.status = status
-        self._body = body
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *exc):
-        return False
-
-    async def text(self):
-        return self._body
-
 
 def _session_returning(bodies: dict[str, str]):
     """A ClientSession stand-in that serves `bodies` per URL."""
@@ -45,8 +30,8 @@ def _session_returning(bodies: dict[str, str]):
         def get(self, url, timeout=None, **kwargs):
             body = bodies.get(url)
             if body is None:
-                return _FakeResp(404, "")
-            return _FakeResp(200, body)
+                return FakeResp(404, "")
+            return FakeResp(200, body)
     return _Session
 
 
@@ -306,6 +291,38 @@ def test_backfill_chunk_urls_populates_legacy_vault(tmp_path):
     assert vault.backfill_chunk_urls() == 0
 
 
+def test_backfill_chunk_urls_stamps_completion_despite_duplicates(tmp_path, caplog):
+    """Duplicate chunks make distinct (hash, url) pairs permanently smaller
+    than the FTS row count, so a count comparison can never prove the
+    one-off scan ran and used to rescan the whole FTS table on every open.
+    The completion stamp in vault_meta must stop the rescan."""
+    import logging
+
+    cfg = TempConfig(str(tmp_path))
+    vault = hc.VaultManager(cfg)
+    text = "identical duplicated chunk body for ledger stamp testing"
+    for i in range(2):
+        vault.index_document(
+            f"https://e.test/dup{i}",
+            [hc.Chunk(text=text, metadata={
+                "header_path": "H", "source": f"https://e.test/dup{i}"})], {})
+    with vault._db() as (conn, cur):
+        cur.execute("DELETE FROM chunk_urls")
+        cur.execute("DELETE FROM vault_meta "
+                    "WHERE key = 'chunk_urls_backfilled'")
+        conn.commit()
+    assert vault.backfill_chunk_urls() == 2
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="hoardcore"):
+        assert vault.backfill_chunk_urls() == 0
+    assert "Backfilling cross-URL chunk ledger" not in caplog.text
+    with vault._db() as (_conn, cur):
+        row = cur.execute(
+            "SELECT value FROM vault_meta "
+            "WHERE key = 'chunk_urls_backfilled'").fetchone()
+    assert row == ("1",)
+
+
 # --------------------------------------------------------------------------
 # 4. Decoded binary must never be indexed as text
 # --------------------------------------------------------------------------
@@ -321,7 +338,7 @@ _JPEG_GARBAGE = (
 
 
 def _detect(markdown, qs=1.0):
-    return hc.HoardCore._detect_junk(markdown, None, {}, qs)
+    return hc.HoardCore._detect_junk(markdown, qs)
 
 
 def test_binary_ratio_distinguishes_garbage_from_prose():

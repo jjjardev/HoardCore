@@ -93,9 +93,45 @@ def test_documented_config_keys_ship_in_the_default_config():
     """Keys the manual tells agents to set must be present in the generated
     hoardcore.toml template, or the setting has nowhere to live."""
     for key in ("cache_dir", "offline", "chrome_min_urls", "sitemap_index_depth",
-                "session_reuse", "urls", "filter_low", "fts_fast_path"):
+                "session_reuse", "urls", "filter_low", "fts_fast_path",
+                "max_body_bytes", "tension_min_shared", "hint_vector"):
         assert key in hc.DEFAULT_CONFIG, \
             f"'{key}' is documented but absent from DEFAULT_CONFIG"
+
+
+# ---------------------------------------------------------------------------
+# README is the human surface: it must not drift either (it did, three times:
+# stale test counts, missing config keys, help text listing a different
+# --json support set than the code implements)
+# ---------------------------------------------------------------------------
+
+README = (ROOT / "README.md").read_text(encoding="utf-8")
+
+
+def test_readme_documents_every_cli_action():
+    choices = set(next(a for a in hc._build_parser()._actions
+                       if a.dest == "action").choices)
+    for choice in sorted(choices):
+        assert (f"`{choice}`" in README or f"--action {choice}" in README
+                or f"hoardcore {choice}" in README), \
+            f"README never mentions action '{choice}'"
+
+
+def test_readme_has_no_hardcoded_test_count():
+    """A literal count ('352 tests') rots the moment a test is added; refer
+    to the suite generically instead."""
+    assert not re.search(r"\b\d{2,}\s+(?:pytest\s+)?tests\b", README), \
+        "README hard-codes a test count — it will drift"
+
+
+def test_cli_examples_do_not_teach_the_outside_artifacts_footgun():
+    """`--out artifacts/report.md` teaches placing a deliverable at the
+    artifacts root, where the next write action's day-folder organizing
+    silently re-homes it. Examples must be day-foldered or omit --out."""
+    for path in re.findall(r"--out\s+(\S+)", hc._EXAMPLES):
+        if path.startswith("artifacts/"):
+            assert re.match(r"artifacts/\d{4}-\d{2}-\d{2}/", path), \
+                f"_EXAMPLES teaches --out {path} (ambiguous artifacts root)"
 
 
 # ---------------------------------------------------------------------------

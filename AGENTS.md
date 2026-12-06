@@ -12,12 +12,19 @@ Cloudflare-aware fetching).
 ## Mandatory first step: read `skill.md` before every task
 
 **Before you do anything else in this repository — any scrape, crawl, search,
-discover, research, or artifact write — you MUST read `skill.md` in full.** It is
+discover, research, or artifact write — you MUST load `skill.md` first.** It is
 the agent operating manual: how to invoke the `hoardcore` CLI, which action maps
 to which user request, the `[V]/[E]/[H]` provenance discipline, the adversarial
 audit step (including source-scoped `[V#N]` checks), artifact conventions, and
 the output-contract step: confirm what artifact the user wants before producing
 one. Follow it.
+
+- **Full read mandatory** for research/solve/artifact-emitting work.
+- **Section load sufficient** for mechanical single actions (`stats`, `check`,
+  `local --list`, `search`, `verify`): `hoardcore --print-skill
+  --skill-section <action>` (frontmatter + Expected Behaviors always included).
+- The Provenance Mandate and Output Contract sections stay mandatory whenever
+  citing sources or emitting an artifact.
 
 - If you run a task *without* having read `skill.md`, stop and read it first.
 - If the user asks to research/scrape/crawl/search content, default to driving

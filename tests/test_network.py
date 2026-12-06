@@ -178,7 +178,7 @@ def test_cli_discover_zero_is_recall_only(tmp_path, monkeypatch):
     seen = {}
 
     class _FakeHC:
-        def __init__(self, vault_name=None):
+        def __init__(self, vault_name=None, **_kwargs):
             pass
 
         @property
@@ -631,7 +631,7 @@ def test_research_answer_first_skips_discovery(tmp_path, monkeypatch):
 
     scraper = hc.HoardCore()
     hit = hc.Chunk(text="cached high-confidence answer body",
-                   metadata={"confidence": "high",
+                   metadata={"confidence": "high", "and_hit": True,
                              "source_url": "https://memory.test/x"})
     scraper.vault.search_vault = lambda *a, **k: [hit]
 
@@ -656,7 +656,7 @@ def test_research_answer_first_disabled_runs_discovery(tmp_path, monkeypatch):
 
     scraper = hc.HoardCore()
     hit = hc.Chunk(text="cached high-confidence answer body",
-                   metadata={"confidence": "high",
+                   metadata={"confidence": "high", "and_hit": True,
                              "source_url": "https://memory.test/x"})
     scraper.vault.search_vault = lambda *a, **k: [hit]
     captured = {}

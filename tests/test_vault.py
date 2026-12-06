@@ -545,13 +545,13 @@ def test_migrate_page_size_rewrites_vault(tmp_path, make_chunk):
     vault.index_document("https://solar.test/1",
                          [make_chunk("solar farm megawatt capacity")], {})
     # Rewrite at 8192 bytes.
-    assert vault.migrate_page_size(8192) is True
+    assert vault.migrate_page_size(8192) == "migrated"
     with vault._db() as (_conn, cur):
         assert cur.execute("PRAGMA page_size").fetchone()[0] == 8192
     # Data survived the rewrite.
     assert len(vault.search_vault("solar", hybrid=False)) == 1
     # Idempotent: already at target -> no-op.
-    assert vault.migrate_page_size(8192) is False
+    assert vault.migrate_page_size(8192) == "already"
 
 
 def test_migrate_page_size_retries_after_stale_tmp(tmp_path, make_chunk):
@@ -569,7 +569,7 @@ def test_migrate_page_size_retries_after_stale_tmp(tmp_path, make_chunk):
     stale = vault.db_path + ".ps8192"
     with open(stale, "w", encoding="utf-8") as f:
         f.write("stale tmp from a failed attempt")
-    assert vault.migrate_page_size(8192) is True
+    assert vault.migrate_page_size(8192) == "migrated"
     assert not os.path.exists(stale)
     with vault._db() as (_conn, cur):
         assert cur.execute("PRAGMA page_size").fetchone()[0] == 8192
@@ -578,7 +578,7 @@ def test_migrate_page_size_retries_after_stale_tmp(tmp_path, make_chunk):
 
 def test_migrate_page_size_noop_at_target(vault):
     """P0.2: migrating to the current size is a no-op returning False."""
-    assert vault.migrate_page_size(16384) is False
+    assert vault.migrate_page_size(16384) == "already"
 
 
 def test_embeddings_int8_quantization():

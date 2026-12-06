@@ -383,3 +383,41 @@ def test_audit_checks_claims_after_a_heading_that_mentions_citation(tmp_path, mo
     # BOTH tags must be analysed; before the fix only the first was.
     assert {c["n"] for c in report["claims"]} == {"1", "2"}, report["claims"]
     assert report["counts"]["unverified"] == 0
+
+
+def test_audit_resumes_after_mid_document_links_heading(tmp_path, monkeypatch):
+    """An exact-links heading mid-document starts a block, but the NEXT
+    heading ends it (mirroring _extract_source_links): a bad tag after it
+    must be audited and fail, not silently skipped while accuracy reports
+    over the checked subset."""
+    scraper = _build_scraper(tmp_path, monkeypatch)
+    body = (
+        "# Report\n\n"
+        "## Citations\n\n"
+        "[#99] https://e.test/not-a-claim\n\n"
+        "## Findings\n\n"
+        'It claims "totally absent wording zzzqqq" [V#1].\n\n'
+        "## Source Links / Citations\n\n"
+        "[#1] https://e.test/p\n"
+    )
+    report = scraper.audit_artifact(_make_artifact(tmp_path, body=body))
+    assert report["total"] == 1, report["claims"]
+    assert report["claims"][0]["verdict"] == "unverified"
+
+
+def test_lint_resumes_after_mid_document_links_heading(tmp_path, monkeypatch):
+    """Lint uses the same reset rule: a table-cell tag after a later
+    heading is still flagged, not skipped past the first links block."""
+    scraper = _build_scraper(tmp_path, monkeypatch)
+    body = (
+        "# Report\n\n"
+        "## Citations\n\n"
+        "[#99] https://e.test/not-a-claim\n\n"
+        "## Findings\n\n"
+        "| cell [V#1] |\n\n"
+        "## Source Links / Citations\n\n"
+        "[#1] https://e.test/p\n"
+    )
+    report = scraper.lint_artifact(_make_artifact(tmp_path, body=body))
+    types = {f["type"] for f in report["findings"]}
+    assert "tag_in_table" in types, report["findings"]

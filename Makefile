@@ -8,7 +8,7 @@
 #
 # Set PYTHON to override the interpreter (defaults to python3.11).
 
-.PHONY: install run discover test bench clean lint audit typecheck coverage check
+.PHONY: install run discover test bench clean lint audit typecheck coverage check version
 
 PYTHON ?= python3.11
 
@@ -16,9 +16,7 @@ install:
 	@echo "🔧 Installing HoardCore into a virtualenv..."
 	@test -d venv || $(PYTHON) -m venv venv
 	venv/bin/python -m pip install --upgrade pip
-	venv/bin/python -m pip install aiohttp curl_cffi trafilatura readability-lxml PyMuPDF python-docx ebooklib lxml fastembed
-	@echo "🧰 Installing the test/lint toolchain (make test/lint/audit/typecheck)..."
-	venv/bin/python -m pip install pytest pytest-cov ruff bandit pyright
+	venv/bin/python -m pip install -e ".[pdf,docx,epub,test]"
 	@echo "For OCR of scanned PDFs, install the optional fallback next:"
 	@echo "  venv/bin/python -m pip install rapidocr_onnxruntime"
 	@echo "✅ Lightweight install complete. Dense retrieval (ONNX, no torch) is on by default."
@@ -41,22 +39,28 @@ lint:
 
 audit:
 	@echo "🔐 Bandit security scan..."
-	venv/bin/bandit -q hoardcore.py
+	venv/bin/python -m bandit -q hoardcore.py
 
 typecheck:
 	@echo "🛡️ Pyright type check..."
-	venv/bin/pyright hoardcore.py --pythonpath venv/bin/python
+	venv/bin/python -m pyright hoardcore.py --pythonpath venv/bin/python
 
 coverage:
 	@echo "📊 Coverage report (fail under 70%)..."
 	venv/bin/python -m pytest tests/ -q --cov=hoardcore --cov-report=term-missing
 
-check: lint audit typecheck coverage
+version:
+	@echo "🔖 Version/changelog sync (same gate CI runs)..."
+	venv/bin/python tools/check_version.py
+
+# `make check` must mean the same thing locally as CI (ci.yml): version
+# sync + coverage floor + the bench perf ceiling are all part of it.
+check: lint audit typecheck coverage version bench
 	@echo "✅ All gates green."
 
 bench:
 	@echo "📐 Running vector-search benchmark (float32 vs int8 x page size)..."
-	venv/bin/python tools/bench_vector.py
+	venv/bin/python tools/bench_vector.py --vectors 20000 --max-ms 500
 
 clean:
 	@echo "🧹 Cleaning up HoardCore data..."

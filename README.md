@@ -2,7 +2,7 @@
 
 Adaptive research engine for AI agents - a memory it can prove, tools you can swap, and a loop that adapts.
 
-![Version](https://img.shields.io/badge/version-0.17.9-blue)
+![Version](https://img.shields.io/badge/version-0.18.0-blue)
 ![Python](https://img.shields.io/badge/python-3.11%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
@@ -24,7 +24,7 @@ Adaptive research engine for AI agents - a memory it can prove, tools you can sw
 
 ## What it is
 
-HoardCore is a single-file Python engine plus CLI. It fetches web pages and local documents into a persistent SQLite vault, retrieves from that vault with hybrid search (SQLite FTS5 fused with ONNX vector search via Reciprocal Rank Fusion), and gives every claim a provenance tag that can be machine-audited.
+HoardCore is a research toolkit for AI agents: a single-file Python engine plus CLI that fetches web pages and local documents into a persistent SQLite vault, retrieves from that vault with hybrid search (SQLite FTS5 fused with ONNX vector search via Reciprocal Rank Fusion — subject to the `fts_fast_path` shortcut below), and gives every claim a provenance tag that can be machine-audited.
 
 **Research mode on crack, with the hood off.** The research loop has depth presets and termination guards. A hard question is split into fronts that are re-hunted when evidence runs thin. Fetching escalates from plain HTTP to TLS impersonation to a browser solver. Four plugin entry points and a lifecycle event bus let you swap in parsers, fetchers, discovery providers, and chunkers. The engine is **extensible, not self-modifying**: it does not write new tools at runtime.
 
@@ -36,9 +36,9 @@ Retrieval is dense by default: an ONNX-quantized sentence-transformer runs on `o
 
 | What adapts | Mechanism |
 |---|---|
-| Research depth | `research` depth presets (3/6/10 passes, 5/8/15 sources) with saturation and diminishing-return termination guards |
+| Research depth | Agent-loop presets in `skill.md` (3/6/10 passes, 5/8/15 sources, saturation guards) — the `research` command itself runs one DISCOVER→INGEST→RECALL→EMIT pass; the agent loops it |
 | Attack on a hard question | `solve` skips fronts the vault already answers, then re-hunts unsaturated fronts with refined queries on later passes |
-| Fetch strategy | `fast` to `balanced` to `aggressive`: aiohttp, then concurrent aiohttp + curl_cffi, then FlareSolverr for challenge pages, with backoff and retry |
+| Fetch strategy | `fast` to `balanced` to `aggressive`: aiohttp, then concurrent aiohttp + curl_cffi, then FlareSolverr for challenge pages (discovery retries with backoff; the fetch legs fall through on failure) |
 | Retrieval backend | Dense ONNX embeddings by default, sparse hashing as fallback, RRF fusion either way |
 | Tool surface | Four plugin groups (`parsers`, `fetchers`, `providers`, `chunkers`) and four event hooks, all failure-tolerant |
 
@@ -52,10 +52,10 @@ Requirements: Python 3.11+, and Docker only if you need Cloudflare-protected pag
 git clone https://github.com/jjjardev/HoardCore.git
 cd HoardCore
 make install                 # venv + core deps: fastembed, onnxruntime, curl_cffi, parsers, test/lint tools
-make test                    # 352 tests
+make test                    # full pytest suite
 ```
 
-Editable install for development: `pip install -e ".[test]"` gives a `hoardcore` console script. Running in place works too: `venv/bin/python hoardcore.py ...`. All three launch the same CLI. The vault lives at `hoardcore_data/vault.db` and deliverables at `artifacts/` by default; both are git-ignored.
+Editable install for development: `pip install -e ".[pdf,docx,epub,test]"` gives a `hoardcore` console script. The agent operating manual ships with the package: `hoardcore --print-skill` prints it. Running in place works too: `venv/bin/python hoardcore.py ...`. All three launch the same CLI. The vault lives at `hoardcore_data/vault.db` and deliverables at `artifacts/` by default; both are git-ignored. Run from the directory containing your `hoardcore.toml` — storage paths resolve relative to cwd unless `--config` pins a file (the first-run config warning names an ignored parent config when one exists).
 
 **FlareSolverr (only for protected pages).** Open pages work without it. For challenge pages, start the container and enable the solver:
 
@@ -158,11 +158,11 @@ First-class controls the agent can expose directly: `--discover N` (`0` = recall
 
 `scrape` fetches one URL; `crawl` follows sitemap/robots URLs with a bounded worker pool; `ingest` takes an explicit `--urls` list; `local` indexes files from `local_inputs/` with no network (`.pdf .docx .epub .html .htm .txt .md`, `--path` scopes inside that folder, `--list` previews).
 
-Each document goes through: fetch (strategy chain) -> parse (trafilatura + readability for HTML; PyMuPDF / python-docx / ebooklib for binaries, optional OCR) -> junk filter (boilerplate, 404s, captchas, transport-error stubs) -> heading-aware chunking -> store in FTS5 plus a content-addressed chunk table, with embeddings backfilled. Batch ingests stream `[ingest n/N]` progress with an ETA and close with an `INGEST LEDGER` naming skipped URLs and reasons. Sitemap indexes are recursed; a crawl that finds URLs but indexes nothing is an error, not a pass. SSRF protection is on by default: non-HTTP schemes, private/LAN/loopback/link-local addresses, and DNS-special names are refused, and redirect hops are re-validated.
+Each document goes through: fetch (strategy chain) -> parse (trafilatura + readability for HTML; PyMuPDF / python-docx / ebooklib for binaries, optional OCR) -> junk filter (boilerplate, 404s, captchas, transport-error stubs) -> heading-aware chunking -> store in FTS5 plus a content-addressed chunk table, with embeddings backfilled. Batch ingests stream `[ingest n/N]` progress with an ETA and close with an `INGEST LEDGER` naming skipped URLs and reasons. Sitemap indexes are recursed; a crawl that finds URLs but indexes nothing is an error, not a pass. SSRF protection is on by default: non-HTTP schemes, private/LAN/loopback/link-local addresses, and DNS-special names are refused, and redirect hops are re-validated before fetching (the FlareSolverr browser leg is the documented exception: only its final URL can be checked, because hops inside the solver cannot be pre-validated).
 
 ### Hybrid retrieval
 
-`search` fuses two candidate lists with RRF (`k=60`): FTS5 keyword ranking and dense vector similarity (or sparse hashing if the dense model is absent). Hits carry:
+`search` fuses two candidate lists with RRF (`k=60`): FTS5 keyword ranking and dense vector similarity (or sparse hashing if the dense model is absent). With the default `embeddings.fts_fast_path=true`, a query whose all-term FTS match fills the result limit returns that FTS ranking directly (hits tagged `fts_fast`, confidence `medium`) and the vector scan never runs; set `fts_fast_path=false` to force the vector+RRF path. Hits carry:
 
 - **Confidence bands** (`high`/`medium`/`low`). Default relative mode ranks within the returned set; only a keyword-backed set can crown `high`. `conf_mode = "absolute"` restores the legacy fixed thresholds.
 - **`corroborated`** count: distinct vault URLs holding the exact same text. Distinct URL is not independence, so treat it as a lead.
@@ -174,7 +174,7 @@ Empty queries return `[]`; punctuation-only queries still run the vector leg in 
 
 `discover` turns a query into ingested sources through DuckDuckGo HTML, falling back to Bing if DuckDuckGo is blocked, and then to `hoardcore.providers` plugins. It uses bounded retry and backoff. If both built-in providers are blocked, harness-side search plus `ingest --urls` is the documented rescue path.
 
-`research` runs the full loop in one command: optional answer-first vault recall, DISCOVER, INGEST, RECALL, EMIT. It writes a grounding-context file (source URLs, scores, confidence bands, distinct-source summary, Source Links block) into `artifacts/YYYY-MM-DD/grounding/`. `--no-answer-first` forces a live hunt; `--discover 0` makes it recall-only.
+`research` runs the full loop in one command: optional answer-first vault recall, DISCOVER, INGEST, RECALL, EMIT. It writes a grounding-context file (source URLs, scores, confidence bands, distinct-source summary, Source Links block) into `artifacts/YYYY-MM-DD/grounding/`. `--no-answer-first` forces a live hunt; `--discover 0` makes it recall-only. The command itself is one pass — the 3/6/10-pass presets in `skill.md` instruct the agent to loop it.
 
 `solve` runs the SIEGE Protocol for grand-challenge questions: decompose into fronts, hunt each front per pass (skipping satisfied fronts, refining unsaturated ones), then emit an Attack Dossier with up to three deduplicated complete-sentence quotes per chunk, claimed barriers, cross-front tensions, bridge candidates, and an honest siege budget. A topic-and-entity gate filters recall before quoting: a chunk must contain a main-question anchor, a place/entity anchor, and front vocabulary; off-topic chunks stay in the vault but are dropped from the dossier, and a front with no on-topic evidence is marked OPEN. The dossier passes `audit` by construction. It is grounding, not an answer; the agent writes the final argument.
 
@@ -186,7 +186,7 @@ Every artifact claim is tagged:
 - `[E]` - external or earlier knowledge, or table/list data rather than contiguous prose.
 - `[H]` - hypothesis or authored framing, ideally with a falsification experiment.
 
-A `[V#N]` tag must sit immediately after a verbatim double-quoted passage in a body paragraph, never in a table row or on an `[E]`/`[H]` line. The artifact ends with a **Source Links / Citations** block (`[#N] URL`, one per line, last). `write_artifact()` refuses path-traversing filenames; day-foldering is automatic. `verify` checks one claim against stored text; `audit` checks that every `[V#N]` is verbatim, mapped to a listed source, and that the source has chunks in the vault.
+A `[V#N]` tag must sit immediately after a verbatim double-quoted passage in a body paragraph, never in a table row or on an `[E]`/`[H]` line. The artifact ends with a **Source Links / Citations** block (`[#N] URL`, one per line, last). `write_artifact()` refuses path-traversing filenames; day-foldering is automatic. `verify` checks one claim against stored text; `audit` checks each scanned `[V#N]` (tags before the closing Source Links block, not backtick-wrapped mentions): verbatim, mapped to a listed source, chunks present in the vault, and the quote present in that cited source itself.
 
 ### Extending the toolbox
 
@@ -197,7 +197,7 @@ No engine edits required. Installed packages advertise entry points:
 myparser = "mylib:parser_entry"
 ```
 
-Groups: `hoardcore.parsers`, `hoardcore.fetchers`, `hoardcore.providers`, `hoardcore.chunkers` (select with `chunking.strategy = "plugin.<name>"`). Broken plugins are skipped with a warning; they never abort a run. For in-process automation, use the event bus:
+Groups: `hoardcore.parsers`, `hoardcore.fetchers`, `hoardcore.providers`, `hoardcore.chunkers` (select with `chunking.strategy = "plugin.<name>"`). Broken plugins are skipped with a warning; they never abort a run. The discovery seam is implemented and failure-tolerant but ships no example plugin yet — smoke-test any plugin with one ingest before relying on it. For in-process automation, use the event bus:
 
 ```python
 import asyncio
@@ -218,8 +218,6 @@ Hooks: `document.ingested`, `chunk.embedded`, `discovery.completed`, `search.com
 ### Vault durability and proof
 
 Documents are append-only by version; chunks are BLAKE2b content-addressed and embedded once. `check` runs a three-phase integrity verification (counts, canonical hashes, vector dimensions) with exit 0/1. Switching embedding config recomputes vectors in place using an embedding fingerprint, so stale vectors are never served and migration is resumable. SQLite runs in WAL mode through a pooled connection manager.
-
-The frontier-synthesis stress test and its reproducible scripts live in `peel_anchor/`; see `peel_anchor/README.md` for the results and how to re-run them.
 
 ## CLI reference
 
@@ -262,11 +260,11 @@ Syntax: `hoardcore ACTION [ARG] [flags]`. Legacy form: `hoardcore URL --action A
 | `--urls U1,U2` | Explicit URL list for scrape/crawl/ingest |
 | `--vault NAME` | Per-topic vault; `a,b,c` adds read-only companions for cross-vault recall |
 | `--out PATH` | Research output path, or `export` JSONL destination |
-| `--mode fast|hybrid` / `--preview-chars N` | Force FTS-only or vector+RRF; CLI preview length (`0` = full) |
+| `--mode fast|hybrid` / `--preview-chars N` | Force FTS-only or hybrid (subject to `fts_fast_path`, see above); CLI preview length (`0` = full) |
 | `--strategy fast|balanced|aggressive` | Fetch chain selection (default from config) |
 | `--parallel` / `--no-parallel` | Per-run override of threaded ingest (8+ chunks) |
 | `--log-level LEVEL` | `debug`, `info` (default), `warning`, `error` |
-| `--json` | Machine-readable stdout for `search`, `stats`, `verify`, `audit`, `solve`; exit codes unchanged |
+| `--json` | Exactly one JSON document on stdout for every action — success and error paths alike (progress and human errors go to stderr); exit codes unchanged |
 | `--path PATH` / `--list` | `local`: scoped path inside `local_inputs/`; read-only preview |
 | `--apply` / `--migrate` / `--force` | Execute prune deletions; rebuild page size; bypass cache |
 
@@ -287,7 +285,7 @@ Never pipe a gate through `tail`/`head`: the shell reports the pipe's exit statu
 
 `verify` returns `VERIFIED` (exit 0), `PARTIAL` (exit 1), or `UNVERIFIED` (exit 2). It folds typographic dashes, smart quotes and apostrophes, full-width Unicode, Unicode case in every script, whitespace, and markdown markers. It does not fold word identity, order, presence, or `%` versus "percent". A denial means "not stored verbatim in this wording", not "false"; `--hint` helps reword. The candidate scan is widened so long claims and non-ASCII text still resolve.
 
-`audit` checks each `[V#N]`: the quoted claim must verify, `N` must appear in the Source Links block as `[#N] URL`, that URL must have chunks in the vault, and the quote must appear in **that cited source** (not merely somewhere in the vault). It prints a per-claim table and citation accuracy, then exits `0`/`1`/`2` as above.
+`audit` checks each scanned `[V#N]`: the quoted claim must verify, `N` must appear in the Source Links block as `[#N] URL`, that URL must have chunks in the vault, and the quote must appear in **that cited source** (not merely somewhere in the vault). It prints a per-claim table and citation accuracy, then exits `0`/`1`/`2` as above. Tags inside the Source Links block itself and backtick-wrapped mentions are not audited; scanning resumes at the next non-links heading after a mid-document links block.
 
 ### Configuration (`hoardcore.toml`)
 
@@ -296,16 +294,16 @@ Generated on first run. Key sections:
 | Section | Notable keys |
 |---|---|
 | `[general]` | `timeout_seconds`, `user_agent` |
-| `[network]` | `default_strategy`, `enable_preflight`, `ssrf_protection` |
+| `[network]` | `default_strategy`, `enable_preflight`, `ssrf_protection`, `max_body_bytes` |
 | `[auth]` | `cookie_string` (e.g. `cf_clearance=...`) |
 | `[storage]` | `root_dir`, `artifacts_dir`, `artifacts_by_day`, `grounding_subdir`, `local_dir`, `page_size`, `save_binary`, `save_raw_html` |
 | `[parsers]` | `enable_pdf`, `enable_docx`, `enable_epub`, `enable_pdf_ocr` |
 | `[solver]` | `enabled` (default false), `url`, `urls`, `solver_timeout`, `session_reuse` |
 | `[crawler]` | `respect_robots`, `sitemap_limit`, `sitemap_index_depth`, `parallel_workers` |
 | `[indexer]` | `enable_fts`, `search_limit`, `parallel`, `near_dedup`, `near_dedup_threshold` |
-| `[embeddings]` | `enabled`, `mode`, `dense_model`, `dim`, `cache_dir`, `offline`, `hybrid_search`, `top_k`, `quantize`, `fts_fast_path`, `conf_mode`, `conf_high_abs`, `conf_low_abs`, `reranker_model` |
+| `[embeddings]` | `enabled`, `mode`, `dense_model`, `dim`, `mrl_dims`, `batch_size`, `cache_dir`, `offline`, `hybrid_search`, `top_k`, `quantize`, `fts_fast_path`, `conf_mode`, `conf_high_abs`, `conf_low_abs`, `recency_half_life_days`, `reranker_model` |
 | `[discovery]` | `max_results`, `top_rank`, `max_retries`, `backoff_seconds` |
-| `[solve]` | `passes`, `sources_per_front`, `facets`, `refinements`, `barrier_patterns`, `bridge_threshold`, `bridge_top_k`, `tension_min_shared`, `topic_anchor_min`, `front_overlap_min`, `entity_anchor_min`, `required_anchors`, `relevance_fallback`, `topic_anchors`, `saturation_min_sources`, `answer_first` |
+| `[solve]` | `passes`, `sources_per_front`, `facets`, `refinements`, `barrier_patterns`, `barrier_classes`, `bridge_threshold`, `bridge_top_k`, `tension_min_shared`, `topic_anchor_min`, `front_overlap_min`, `entity_anchor_min`, `required_anchors`, `relevance_fallback`, `topic_anchors`, `saturation_min_sources`, `answer_first` |
 | `[research]` | `answer_first`, `filter_low`, `max_per_source` |
 | `[chunking]` | `max_tokens`, `overlap_tokens`, `strategy` |
 | `[retrieval]` | `chrome_min_urls` |
@@ -337,9 +335,8 @@ hoardcore.py       Entire engine: config, fetcher, parsers, chunker, crawler,
                    discovery, vault, CLI, research and SIEGE actions
 skill.md           Agent operating manual (read by AGENTS.md)
 AGENTS.md          Agent trigger file loaded at session start
-peel_anchor/       Reproducible frontier-synthesis stress test
 tools/             Version-sync gate, solver health check, benchmarks
-tests/             352 pytest tests (CLI, vault, network, audit, solve, OCR, ...)
+tests/             pytest suite (CLI, vault, network, audit, solve, OCR, ...)
 artifacts/         Runtime deliverables (git-ignored)
 hoardcore_data/    Vault files (git-ignored)
 local_inputs/      Read-only source folder for --action local (git-ignored)
@@ -355,11 +352,11 @@ make audit       # bandit
 make typecheck   # pyright
 make coverage    # 70% gate
 make bench       # vector-search benchmark
-make check       # all of the above
-make clean       # wipe vault, caches, config
+make check       # all of the above (= CI)
+make clean       # wipe vault + caches (hoardcore.toml is kept)
 ```
 
-Python 3.11+, `from __future__ import annotations` throughout, annotated public signatures, heavy dependencies lazy-imported, minimal global state. Run `venv/bin/python tools/check_version.py` before a release: `__version__`, `pyproject.toml`, the README badge, and the git tag must agree.
+Python 3.11+, `from __future__ import annotations` throughout, annotated public signatures, heavy dependencies lazy-imported, minimal global state. Run `venv/bin/python tools/check_version.py` before a release: `__version__`, `pyproject.toml`, the README badge, the CHANGELOG top heading, and the git tag must agree. Bump the version once per release (not per commit); pushing a `v*` tag builds the distribution + `SHA256SUMS` via `.github/workflows/release.yml`.
 
 ## Troubleshooting
 
