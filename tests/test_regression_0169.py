@@ -222,6 +222,7 @@ def test_flaresolverr_cookies_sent_as_list():
     hc.aiohttp.ClientSession = _Session
     try:
         f = hc.NetworkFetcher(cfg)
+        f._ssrf_protected = False  # fake t.test host; gate pinned elsewhere
         text, _bin, _ctype, status = asyncio.run(
             f._fetch_flaresolverr("https://t.test/x"))
     finally:
@@ -302,6 +303,8 @@ def test_robots_txt_fetched_once_per_crawl(monkeypatch):
             return FakeResp(200, robots)
 
     monkeypatch.setattr(hc.aiohttp, "ClientSession", _Session)
+    monkeypatch.setattr(hc.NetworkFetcher, "validate_url_target",
+                        staticmethod(lambda _u: True))
     planner = hc.CrawlerPlanner(TempConfig("/tmp/robots-once", {
         "crawler.respect_robots": True,
     }))

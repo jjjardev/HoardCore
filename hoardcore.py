@@ -20,7 +20,7 @@ Usage (short form; legacy `URL --action ...` and `_ --action ...` still work):
 """
 from __future__ import annotations
 
-__version__ = "0.18.0"
+__version__ = "0.18.1"
 
 import argparse
 import asyncio
@@ -36,6 +36,7 @@ import logging
 import os
 import queue
 import re
+import secrets
 import socket
 import sqlite3
 import subprocess  # nosec B404 - isolated curl_cffi leg, fixed argv
@@ -48,13 +49,16 @@ import weakref
 import zipfile
 from array import array
 from collections.abc import Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from html import unescape as _html_unescape
-from itertools import combinations
+from itertools import combinations, islice
 from typing import Any, NoReturn
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse, urlunparse
+from urllib.request import Request as _SyncRequest
+from urllib.request import urlopen as _sync_urlopen
 
 # --- GUARANTEED DEPENDENCIES (Installed via Makefile) ---
 import aiohttp
@@ -117,7 +121,7 @@ except ImportError:
 # can catch. The leg therefore runs in a short-lived child process. A child
 # crash is treated exactly like any other leg failure: the chain falls through.
 _CURL_CHILD = r'''
-import base64, json, sys
+import base64, json, os, sys
 try:
     from curl_cffi import requests as cr
 except Exception:
@@ -128,31 +132,72 @@ try:
     # before fetching it (SSRF). Older curl_cffi builds without redirect
     # control fall back to internal following; the parent then validates
     # the final URL exactly as before.
+    _streamed = True
     try:
         r = cr.get(p["url"], cookies=p.get("cookies"), headers=p.get("headers"),
                    impersonate=p.get("impersonate", "chrome120"),
-                   timeout=p.get("timeout", 30), allow_redirects=False)
+                   timeout=p.get("timeout", 30), allow_redirects=False,
+                   stream=True)
     except TypeError:
-        r = cr.get(p["url"], cookies=p.get("cookies"), headers=p.get("headers"),
-                   impersonate=p.get("impersonate", "chrome120"),
-                   timeout=p.get("timeout", 30))
+        _streamed = False
+        try:
+            r = cr.get(p["url"], cookies=p.get("cookies"), headers=p.get("headers"),
+                       impersonate=p.get("impersonate", "chrome120"),
+                       timeout=p.get("timeout", 30), allow_redirects=False)
+        except TypeError:
+            r = cr.get(p["url"], cookies=p.get("cookies"), headers=p.get("headers"),
+                       impersonate=p.get("impersonate", "chrome120"),
+                       timeout=p.get("timeout", 30))
     ct = r.headers.get("Content-Type", "text/plain").split(";")[0].strip()
     out = {"status": r.status_code,
            "final_url": str(getattr(r, "url", p["url"]) or p["url"]),
            "location": r.headers.get("Location"),
            "content_type": ct, "text": None, "binary_b64": None}
     if r.status_code == 200:
-        content = getattr(r, "content", None) or b""
-        if len(content) > p.get("max_bytes", 20000000):
-            out["error"] = "BODY_TOO_LARGE"
-        elif b"%PDF" in content[:1024]:
-            out["binary_b64"] = base64.b64encode(content).decode("ascii")
-            out["content_type"] = "application/pdf"
-        elif "text" in ct or not content:
-            out["text"] = r.text
+        _maxb = p.get("max_bytes", 20000000)
+        content = None
+        _iter = getattr(r, "iter_content", None) if _streamed else None
+        if callable(_iter):
+            # Streamed read: stop AT the cap instead of materializing a
+            # hostile body whole and measuring it afterwards (OOM before
+            # the check was the bug).
+            _buf = bytearray()
+            _too_large = False
+            for _chunk in _iter(8192):
+                if isinstance(_chunk, str):
+                    _chunk = _chunk.encode("utf-8", "ignore")
+                _buf.extend(_chunk)
+                if len(_buf) > _maxb:
+                    _too_large = True
+                    break
+            if _too_large:
+                # No r.close(): in stream mode it joins curl_cffi's pump
+                # thread until EOF — exactly the drain we are refusing.
+                # The hard exit after printing (below) aborts the child.
+                out["error"] = "BODY_TOO_LARGE"
+            else:
+                content = bytes(_buf)
         else:
-            out["binary_b64"] = base64.b64encode(content).decode("ascii")
-    print(json.dumps(out))
+            content = getattr(r, "content", None) or b""
+            if len(content) > _maxb:
+                out["error"] = "BODY_TOO_LARGE"
+                content = None
+        if content is not None:
+            if b"%PDF" in content[:1024]:
+                out["binary_b64"] = base64.b64encode(content).decode("ascii")
+                out["content_type"] = "application/pdf"
+            elif "text" in ct or not content:
+                out["text"] = (r.text if not _streamed
+                               else content.decode("utf-8", "ignore"))
+            else:
+                out["binary_b64"] = base64.b64encode(content).decode("ascii")
+    print(json.dumps(out), flush=True)
+    if out.get("error") == "BODY_TOO_LARGE":
+        # Hard-exit: curl_cffi's download pump thread is non-daemon and
+        # would otherwise keep this child alive until the drip ends
+        # (r.close() alone does not unblock it). The verdict is already
+        # flushed; the parent treats any child exit shape uniformly.
+        os._exit(0)
 except Exception as exc:
     print(json.dumps({"error": str(exc)}))
 '''
@@ -3443,6 +3488,48 @@ class VaultManager:
 # this, every run used to end with an "Unclosed client session" warning.
 _LIVE_FETCHERS: weakref.WeakSet[NetworkFetcher] = weakref.WeakSet()
 
+# Daemon-thread executor for sync plugin calls (AF-06): `wait_for` can
+# abandon a hung sync plugin, but the default executor's non-daemon
+# threads are joined at interpreter exit and would hang the process on
+# the very plugin the timeout just gave up on. (ThreadPoolExecutor has
+# no daemon switch on this Python, hence this minimal submit() pool.)
+class _DaemonPluginExecutor(ThreadPoolExecutor):
+    """ThreadPoolExecutor interface (for run_in_executor typing) whose
+    submit() dispatches to our own daemon threads; the base pool's
+    threads are never spawned because base submit() is never called."""
+
+    def __init__(self, max_workers: int = 4):
+        super().__init__(max_workers=1)
+        self._work_q: queue.Queue = queue.Queue()
+        for i in range(max_workers):
+            threading.Thread(target=self._worker, daemon=True,
+                             name=f"hoardcore-plugin-{i}").start()
+
+    def _worker(self) -> None:
+        while True:
+            fn, args, fut = self._work_q.get()
+            if not fut.set_running_or_notify_cancel():
+                continue
+            try:
+                fut.set_result(fn(*args))
+            except BaseException as e:  # surfaced via the future
+                fut.set_exception(e)
+
+    def submit(self, fn, *args, **kwargs):
+        fut: Future = Future()
+        if kwargs:
+            _orig = fn
+
+            def _shim(*a, _kw=kwargs):
+                return _orig(*a, **_kw)
+
+            fn = _shim
+        self._work_q.put((fn, args, fut))
+        return fut
+
+
+_PLUGIN_EXECUTOR = _DaemonPluginExecutor(max_workers=4)
+
 
 def _pdf_sniff(data: bytes) -> tuple[bool, bool]:
     """(is_pdf, has_eof) for a fetched body: `%PDF` magic within the first
@@ -3467,6 +3554,29 @@ async def _read_body_capped(content: Any, cap: int) -> bytes | None:
         if len(buf) > cap:
             return None
     return bytes(buf)
+
+
+def _solver_destroy_sync(sid: str, urls: tuple[str, ...]) -> bool:
+    """Best-effort synchronous `sessions.destroy` for a weakref finalizer
+    (HC-LC-10): runs when a fetcher is dropped without `aclose()`, when
+    no event loop can be assumed. Tries each endpoint in order until one
+    acknowledges; every failure is swallowed (a finalizer must never
+    raise) and the solver-side session self-expires upstream."""
+    for url in urls:
+        try:
+            req = _SyncRequest(  # nosec B310 - solver endpoints are operator-configured http(s)
+                url,
+                data=json.dumps({"cmd": "sessions.destroy",
+                                 "session": sid}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST")
+            with _sync_urlopen(req, timeout=5) as resp:  # nosec B310
+                body = json.loads(resp.read().decode("utf-8", "ignore") or "{}")
+                if body.get("status") == "ok":
+                    return True
+        except Exception as e:
+            logger.debug(f"Solver finalizer destroy via {url} failed: {e}")
+    return False
 
 
 class NetworkFetcher:
@@ -3510,6 +3620,25 @@ class NetworkFetcher:
         # Reuse one browser session for the whole run (see _ensure_solver_session).
         self._solver_reuse = bool(config.get('solver.session_reuse', True))
         self._solver_session: str | None = None
+        # HC-LC-01: the endpoint that CREATED the session. A session id is
+        # only meaningful on its owning solver, so session-scoped commands
+        # route there first instead of replaying the endpoint list.
+        self._solver_session_url: str | None = None
+        # True once creation has been acknowledged; a sid assigned before
+        # the create await (HC-LC-09) is tracked but not yet established,
+        # so concurrent ensures still serialize on the create lock.
+        self._solver_session_established = False
+        # HC-LC-08: a destroy that was not acknowledged. The sid is kept
+        # (not forgotten at swap time) so the next close retries it.
+        self._solver_pending_destroy: tuple[str, str | None] | None = None
+        self._solver_last_ok_url: str | None = None
+        self._solver_last_tried_url: str | None = None
+        self._solver_preferred_url: str | None = None
+        self._solver_preferred_sid: str | None = None
+        # sid -> weakref.finalize handle (HC-LC-10). A registry, not a
+        # single slot: a pending/unestablished sid and a newer live sid
+        # can coexist, and each keeps its own dropped-fetcher net.
+        self._solver_finalizers: dict[str, Any] = {}
         # Creation lock for the reused session (per running loop, recreated
         # when the loop changes): concurrent first-solves otherwise race.
         self._solver_create_lock: asyncio.Lock | None = None
@@ -3587,43 +3716,109 @@ class NetworkFetcher:
             return False
         if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
             ip = ipaddress.ip_address(ip.ipv4_mapped)
-        return ip.is_global
+        # Embedded-IPv4 forms: `is_global` alone trusts the OUTER address,
+        # so an encoding whose payload is a private/metadata IPv4 slips
+        # through — NAT64 well-known prefix 64:ff9b::/96 (and its ::a9fe:
+        # short form) report global even when the embedded IPv4 is
+        # 169.254.169.254, as does the deprecated IPv4-compatible ::/96.
+        # 6to4/Teredo likewise carry an embedded IPv4. Any embedded
+        # address must itself be public, whatever the outer form claims.
+        embedded: list[ipaddress.IPv4Address] = []
+        if isinstance(ip, ipaddress.IPv6Address):
+            if ip.sixtofour is not None:
+                embedded.append(ip.sixtofour)
+            if ip.teredo is not None:
+                embedded.extend(ip.teredo)
+            _int = int(ip)
+            if (_int >> 32 == 0 and _int > 1  # ::/96 IPv4-compatible (not ::/::1)
+                    or ip in ipaddress.IPv6Network("64:ff9b::/96")
+                    # IPv4-translated ::ffff:0:0/96 (SIIT): the mapped
+                    # check above covers ::ffff:a.b.c.d, NOT this prefix;
+                    # the ffff:0000 low-64-high pattern is its sibling form.
+                    or ip in ipaddress.IPv6Network("::ffff:0:0/96")
+                    or ((_int >> 32) & 0xFFFFFFFF) == 0xFFFF0000):
+                embedded.append(ipaddress.IPv4Address(_int & 0xFFFFFFFF))
+            elif ip in ipaddress.IPv6Network("64:ff9b:1::/48"):
+                # Local-use NAT64 carries the IPv4 in bits 48-80.
+                embedded.append(ipaddress.IPv4Address((_int >> 48) & 0xFFFFFFFF))
+            # ISATAP: 0000:5efe:a.b.c.d in the low 64 bits of any unicast
+            # prefix — the embedded IPv4 must be public too.
+            if (_int >> 32) & 0xFFFFFFFF == 0x00005EFE:
+                embedded.append(ipaddress.IPv4Address(_int & 0xFFFFFFFF))
+        return ip.is_global and all(
+            NetworkFetcher._is_public_ip(str(e)) for e in embedded)
 
     @staticmethod
-    def validate_url_target(url: str) -> bool:
-        """SSRF gate for a fetch target: scheme + host allowlist, resolve-then-
-        validate, with a blocklist backstop for metadata/DNS-special names.
+    def _validate_url_target_reason(url: str) -> str:
+        """SSRF gate verdict for a fetch target: "ok" | "blocked" |
+        "unresolvable". The split matters to callers: a security refusal
+        is a hard error (SSRF_BLOCKED, CLI exit 2), while an unresolvable
+        host is an ordinary fetch failure (FETCH_FAILED, exit 1 with a
+        ledger entry) — both REFUSE the fetch (fail-closed: a DNS
+        failure at check time proves nothing about where a later lookup
+        lands), but they are not the same diagnosis.
 
-        Every resolved address must be public (a host that resolves even ONE
-        internal address is refused). An unresolvable host is allowed through —
-        it cannot reach anything, and the subsequent real fetch will fail on
-        its own. DNS rebinding (public IP at check time, internal at fetch
-        time) is the residual risk, mitigated here by validating the final URL
-        after any redirect chain; full connection-time pinning is a server-mode
-        hardening (not needed for the single-user CLI threat model).
+        Every resolved address must be public (a host that resolves even
+        ONE internal address is refused). DNS rebinding (public IP at
+        check time, internal at fetch time) is the residual risk,
+        mitigated here by validating the final URL after any redirect
+        chain; full connection-time pinning is a server-mode hardening
+        (not needed for the single-user CLI threat model).
         """
         try:
             parsed = urlparse(url)
         except ValueError:
-            return False
+            return "blocked"
         if (parsed.scheme or "").lower() not in ("http", "https"):
-            return False
-        host = (parsed.hostname or "").lower()
+            return "blocked"
+        host = (parsed.hostname or "").lower().rstrip(".")
         if not host:
-            return False
+            return "blocked"
+        # Trailing-dot FQDNs (`metadata.google.`, `a.internal.`) resolve to
+        # the same host — strip the root dot BEFORE the blocklist/suffix
+        # checks or the dot form sails past both.
         if host in NetworkFetcher._SSRF_BLOCKED_HOSTS:
-            return False
+            return "blocked"
         if host.endswith(".internal") or host.endswith(".local"):
-            return False
+            return "blocked"
         try:
             port = parsed.port or (443 if parsed.scheme == "https" else 80)
             infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
         except (socket.gaierror, OSError):
-            # Cannot resolve -> cannot reach anything -> allow (fetch fails).
-            return True
+            return "unresolvable"
         except (OverflowError, ValueError):
-            return False
-        return all(NetworkFetcher._is_public_ip(str(info[4][0])) for info in infos)
+            return "blocked"
+        if infos and all(NetworkFetcher._is_public_ip(str(info[4][0]))
+                         for info in infos):
+            return "ok"
+        return "blocked"
+
+    @staticmethod
+    def validate_url_target(url: str) -> bool:
+        """True only when the SSRF gate returns "ok" (see `_validate_url_target_reason`)."""
+        return NetworkFetcher._validate_url_target_reason(url) == "ok"
+
+    # Identity marker for `_ssrf_gate`: the unpatched validator's function
+    # object. Test doubles replace `validate_url_target` on the class, which
+    # breaks this identity and routes classification through the double.
+    _real_validate_func = validate_url_target
+
+    def _ssrf_gate(self, url: str) -> str:
+        """One-lookup SSRF verdict honoring a replaced `validate_url_target`.
+
+        Unpatched (the real gate): a single `_validate_url_target_reason`
+        call decides both refusal and classification — classifying from a
+        second DNS lookup could disagree with the first under a flapping
+        resolver (AF-07). Patched (test doubles): the double decides
+        refusal; the reason function only classifies an already-refused
+        target."""
+        if type(self).validate_url_target is type(self)._real_validate_func:
+            return self._validate_url_target_reason(url)
+        if self.validate_url_target(url):
+            return "ok"
+        return ("unresolvable"
+                if self._validate_url_target_reason(url) == "unresolvable"
+                else "blocked")
 
     @staticmethod
     async def _fetch_validated_text(url: str, user_agent: str, timeout_s: int,
@@ -3670,6 +3865,18 @@ class NetworkFetcher:
         logger.warning(f"Validated fetch: redirect limit exceeded at {url}")
         return None
 
+    @staticmethod
+    def _cookies_allowed_for_hop(original_url: str, current_url: str) -> bool:
+        """Auth cookies may ride a hop only to the ORIGINAL host over a
+        scheme no weaker than the original: same host, and never an
+        https -> http downgrade (which would send the cookie string in
+        cleartext). Host comparison is case-insensitive."""
+        orig = urlparse(original_url)
+        cur = urlparse(current_url)
+        return ((cur.hostname or "").lower() == (orig.hostname or "").lower()
+                and not ((orig.scheme or "").lower() == "https"
+                         and (cur.scheme or "").lower() != "https"))
+
     def _parse_cookies(self) -> dict[str, str]:
         cookies = {}
         if not self._cookie_string:
@@ -3692,12 +3899,16 @@ class NetworkFetcher:
         """
         if not self._enable_preflight or not self._parse_cookies():
             return True
-        if self._ssrf_protected and not self.validate_url_target(url):
-            # A SSRF block is a security refusal, NOT a Cloudflare cookie
-            # expiry — propagate it under its own marker so the caller reports
-            # the right diagnostic (S4).
-            logger.warning(f"Preflight: SSRF guard refused target {url}")
-            raise RuntimeError("SSRF_BLOCKED")
+        if self._ssrf_protected:
+            _gate = self._ssrf_gate(url)
+            if _gate == "unresolvable":
+                logger.warning(f"Preflight: unresolvable target {url}")
+                raise RuntimeError("PREFLIGHT_ERROR")
+            if _gate != "ok":
+                # A SSRF block is a security refusal, NOT a Cloudflare
+                # cookie expiry — propagate under its own marker (S4).
+                logger.warning(f"Preflight: SSRF guard refused target {url}")
+                raise RuntimeError("SSRF_BLOCKED")
 
         try:
             async with aiohttp.ClientSession() as session, session.head(
@@ -3770,14 +3981,15 @@ class NetworkFetcher:
         try:
             session = self._shared_session()
             current = url
-            original_host = urlparse(url).hostname
             for _ in range(6):  # initial request + up to 5 redirect hops
                 if self._ssrf_protected and not self.validate_url_target(current):
                     logger.warning(f"aiohttp: SSRF guard refused target {current}")
                     return None, None, 'text/html', 403
-                # Auth cookies are scoped to the original host: an open
-                # redirect must not leak cookie_string to a third-party host.
-                hop_cookies = (cookies if urlparse(current).hostname == original_host
+                # Auth cookies are scoped to the original host AND scheme:
+                # an open redirect must not leak cookie_string to a
+                # third-party host, nor downgrade https -> http same-host
+                # (cleartext) mid-chain.
+                hop_cookies = (cookies if self._cookies_allowed_for_hop(url, current)
                                else {})
                 async with session.get(
                     current, cookies=hop_cookies, timeout=timeout,
@@ -3849,11 +4061,16 @@ class NetworkFetcher:
             "max_bytes": self._max_body_bytes,
         }
 
+        base_cookies = payload["cookies"]
+
         async def _once(current_url: str) -> dict[str, Any] | None:
             payload["url"] = current_url
-            # Cookies scoped to the original host, as in the aiohttp leg.
-            if urlparse(current_url).hostname != urlparse(url).hostname:
-                payload["cookies"] = {}
+            # Cookies scoped to the original host AND scheme, recomputed
+            # per hop from the base set (never destructively mutated: a
+            # chain that wandered off-host and came back regains cookies).
+            payload["cookies"] = (base_cookies
+                                  if self._cookies_allowed_for_hop(url, current_url)
+                                  else {})
 
             def _run() -> subprocess.CompletedProcess[str]:
                 return subprocess.run(  # nosec B603 - fixed interpreter/argv, no shell
@@ -3926,12 +4143,45 @@ class NetworkFetcher:
                           timeout: ClientTimeout) -> dict[str, Any] | None:
         """POST one command to the solver endpoint; return its JSON body or None.
 
-        Every command is retried once against the *secondary* endpoint when
-        `solver.urls` lists more than one, so a single dead container degrades
-        throughput instead of failing the fetch.
+        Endpoint discipline (HC-LC-01/11):
+
+        - Session-scoped commands route ONLY to the endpoint that created
+          the session (`_solver_preferred_url` override for that sid, else
+          the tracked owner); a sid sent to any other solver is meaningless
+          (RG-10). Stateless commands keep the full ordered fallback list.
+        - Failover happens on connection errors (request never sent) — and,
+          for `request.get`/`sessions.create`, on HTTP-error or error-status
+          replies. Timeouts are AMBIGUOUS (the command may have executed):
+          they never replay, because replaying `sessions.create` would
+          strand a twin session with the same sid on a second server.
+        - `sessions.create`/`sessions.destroy` never replay on a non-200
+          reply; the caller decides (stateless fallback / pending-destroy
+          retry) with the failure visible at warning level (HC-LC-07).
         """
-        urls = self._solver_urls
+        _cmd = str(payload.get("cmd") or "")
+        urls = list(self._solver_urls)
+        _owner = None
+        if payload.get("session"):
+            if self._solver_preferred_sid is not None \
+                    and payload.get("session") == self._solver_preferred_sid:
+                _owner = self._solver_preferred_url
+            elif payload.get("session") == self._solver_session:
+                _owner = self._solver_session_url
+        if _owner is not None and payload.get("session"):
+            # RG-10: a session id is meaningless on any other solver —
+            # route session-scoped commands ONLY to the owner. (Stateless
+            # commands keep the full ordered fallback list.)
+            urls = [_owner]
+        _last_error_body: dict[str, Any] | None = None
+        # Cap the solver's JSON envelope while streaming it in: a
+        # `request.get` reply embeds the whole target body as a JSON
+        # string, so resp.json() would materialize an unbounded body
+        # before the max_body_bytes check in _fetch_flaresolverr ever
+        # runs. The envelope allowance (cap at 1.5x + 1MB) covers JSON
+        # escaping/headers on a body that itself sits AT the cap.
+        _envelope_cap = int(self._max_body_bytes * 1.5) + 1_000_000
         for url in urls:
+            self._solver_last_tried_url = url
             try:
                 async with aiohttp.ClientSession() as session, session.post(
                     url, json=payload, timeout=timeout
@@ -3939,14 +4189,52 @@ class NetworkFetcher:
                     if resp.status != 200:
                         logger.warning(
                             f"FlareSolverr: {url} returned HTTP {resp.status}")
+                        if _cmd in ("sessions.create", "sessions.destroy"):
+                            return {"status": "error",
+                                    "message": f"HTTP {resp.status} from {url}"}
                         continue
-                    return await resp.json()
+                    _content = getattr(resp, "content", None)
+                    if _content is not None and hasattr(_content, "iter_chunked"):
+                        _raw = await _read_body_capped(_content, _envelope_cap)
+                        if _raw is None:
+                            logger.warning(
+                                f"FlareSolverr: reply from {url} exceeds the "
+                                "solver envelope cap; refusing.")
+                            return {"status": "error",
+                                    "message": "BODY_TOO_LARGE"}
+                        body = json.loads(_raw.decode("utf-8", "ignore"))
+                    else:
+                        body = await resp.json()
+                    if _cmd == "sessions.create":
+                        # Only create records the owner (RG-11: a racing
+                        # request.get must not overwrite the create verdict).
+                        self._solver_last_ok_url = url
+                    if _cmd == "sessions.create" \
+                            and isinstance(body, dict) \
+                            and body.get("status") != "ok" \
+                            and url != urls[-1]:
+                        logger.warning(
+                            f"FlareSolverr: {url} returned "
+                            f"status={body.get('status')!r} for "
+                            "sessions.create; trying the next endpoint.")
+                        _last_error_body = body
+                        continue
+                    return body
+            except TimeoutError as e:
+                # Ambiguous: the command may already have executed on this
+                # endpoint. Never replay it on the next one (HC-LC-11).
+                detail = str(e) or e.__class__.__name__
+                logger.warning(
+                    f"FlareSolverr: {url} timed out ({detail}); outcome "
+                    "ambiguous, not replaying on another endpoint.")
+                return {"status": "error",
+                        "message": f"timeout from {url} (ambiguous)"}
             except Exception as e:
                 detail = str(e) or e.__class__.__name__
                 logger.warning(
                     f"FlareSolverr: {url} failed ({e.__class__.__name__}): {detail}")
                 continue
-        return None
+        return _last_error_body
 
     def _solver_request_lock(self) -> asyncio.Lock:
         """Per-event-loop lock serializing request.get on the shared
@@ -3957,6 +4245,73 @@ class NetworkFetcher:
             self._solver_io_lock = asyncio.Lock()
             self._solver_io_loop = loop
         return self._solver_io_lock
+
+    def _solver_create_lock_obj(self) -> asyncio.Lock:
+        """Per-event-loop creation lock (shared by ensure and close so the
+        pointer swap in close serializes against an in-flight create)."""
+        loop = asyncio.get_running_loop()
+        if (self._solver_create_lock is None
+                or self._solver_create_loop is not loop):
+            self._solver_create_lock = asyncio.Lock()
+            self._solver_create_loop = loop
+        return self._solver_create_lock
+
+    def _track_solver_finalizer(self, sid: str,
+                                url: str | None) -> None:
+        """(Re)register the HC-LC-10 dropped-fetcher finalizer for *sid*
+        (other sids' finalizers are untouched)."""
+        self._untrack_solver_finalizer(sid)
+        urls = ([url] if url else []) + [u for u in self._solver_urls
+                                         if u != url]
+        with suppress(Exception):
+            self._solver_finalizers[sid] = weakref.finalize(
+                self, _solver_destroy_sync, sid, tuple(urls))
+
+    def _untrack_solver_finalizer(self, sid: str | None = None) -> None:
+        """Detach *sid*'s finalizer (or all of them when *sid* is None)."""
+        if sid is None:
+            targets = list(self._solver_finalizers)
+        else:
+            targets = [sid] if sid in self._solver_finalizers else []
+        for target in targets:
+            with suppress(Exception):
+                self._solver_finalizers.pop(target, None).detach()
+
+    async def _destroy_solver_session(self, sid: str,
+                                      preferred_url: str | None = None) -> bool:
+        """Destroy *sid* on its owning endpoint; verify the reply (HC-LC-07).
+
+        Returns True only on an acknowledged (`status == "ok"`) destroy.
+        Failures log WARNING with sid + endpoint and return False so the
+        caller can keep the sid for a later retry (HC-LC-08) — best
+        effort, but never silent."""
+        # Preferred routing is scoped to THIS sid (RG-11): a concurrent
+        # command for another sid must not inherit this destroy's owner.
+        self._solver_preferred_url = preferred_url
+        self._solver_preferred_sid = sid
+        try:
+            data = await self._solver_cmd(
+                {"cmd": "sessions.destroy", "session": sid},
+                ClientTimeout(total=15))
+        except Exception as e:  # _solver_cmd normally swallows; belt+braces
+            logger.warning(
+                f"FlareSolverr: sessions.destroy for {sid!r} failed "
+                f"({e.__class__.__name__}): {e}; session may leak on the "
+                "solver host.")
+            return False
+        finally:
+            self._solver_preferred_url = None
+            self._solver_preferred_sid = None
+        if data and data.get("status") == "ok":
+            self._untrack_solver_finalizer(sid)
+            return True
+        logger.warning(
+            f"FlareSolverr: sessions.destroy for {sid!r} via "
+            f"{preferred_url or self._solver_session_url or self._solver_urls} "
+            f"not acknowledged (status={None if data is None else data.get('status')!r} "
+            f"message={None if data is None else data.get('message')!r}); "
+            "session may leak on the solver host.")
+        return False
 
     async def _ensure_solver_session(self) -> str | None:
         """Create (once) the browser session reused across a batch of solves.
@@ -3972,20 +4327,39 @@ class NetworkFetcher:
         """
         if not self._solver_reuse:
             return None
-        if self._solver_session is not None:
+        if self._solver_session is not None and (
+                self._solver_session_established or self._solver_session == ""):
             return self._solver_session or None
         # Locked creation (per running loop, double-checked inside):
         # concurrent first-solves (parallel crawl workers) otherwise race
         # to create two sessions and lose one update.
-        loop = asyncio.get_running_loop()
-        if (self._solver_create_lock is None
-                or self._solver_create_loop is not loop):
-            self._solver_create_lock = asyncio.Lock()
-            self._solver_create_loop = loop
-        async with self._solver_create_lock:
-            if self._solver_session is not None:
+        async with self._solver_create_lock_obj():
+            if self._solver_session is not None and (
+                    self._solver_session_established
+                    or self._solver_session == ""):
                 return self._solver_session or None
-            sid = f"hc{int(time.time())}"
+            # A cancelled earlier create left an unestablished sid tracked:
+            # destroy it best-effort now instead of overwriting the handle
+            # and stranding that server-side session (HC-LC-09 follow-up).
+            _prev = self._solver_session
+            if _prev:
+                _prev_url = self._solver_session_url
+                if not await self._destroy_solver_session(_prev, _prev_url) \
+                        and self._solver_pending_destroy is None:
+                    self._solver_pending_destroy = (_prev, _prev_url)
+                self._untrack_solver_finalizer(_prev)
+            # HC-LC-05: second-resolution ids collide across processes.
+            sid = f"hc{int(time.time())}-{os.getpid()}-" \
+                f"{secrets.token_hex(4)}"
+            # HC-LC-09: assign BEFORE the await, so a cancellation during
+            # create leaves a tracked sid (destroyable via close/finalizer)
+            # instead of a server-side session with no local handle. The
+            # established flag keeps concurrent ensures serializing on the
+            # lock rather than racing a request at an uncreated session.
+            self._solver_session = sid
+            self._solver_session_url = None
+            self._solver_session_established = False
+            self._track_solver_finalizer(sid, None)
             timeout = ClientTimeout(total=self._solver_timeout + 10)
             data = await self._solver_cmd(
                 {"cmd": "sessions.create", "session": sid,
@@ -3993,35 +4367,82 @@ class NetworkFetcher:
                 timeout,
             )
             if data and data.get("status") == "ok":
-                self._solver_session = sid
+                self._solver_session_url = self._solver_last_ok_url
+                self._solver_session_established = True
+                self._track_solver_finalizer(sid, self._solver_session_url)
                 logger.info(f"FlareSolverr: reusing browser session {sid!r} for "
                             "this run (challenge solved once).")
             else:
                 # Stateless fallback: every solve pays the full challenge
-                # again, but the fetch still works.
+                # again, but the fetch still works. HC-LC-06: the ""
+                # sentinel is reset to None by close_solver_session, so a
+                # later run/ensure can retry creation. An AMBIGUOUS timeout
+                # may have created the session server-side: keep the sid
+                # as pending-destroy (retried on close / finalizer) instead
+                # of forgetting it (HC-LC-11 follow-up).
+                _ambiguous = bool(data and "ambiguous" in str(
+                    data.get("message") or ""))
                 self._solver_session = ""
+                self._solver_session_url = None
+                self._solver_session_established = False
+                if _ambiguous:
+                    _amb_url = self._solver_last_tried_url
+                    if self._solver_pending_destroy is None:
+                        self._solver_pending_destroy = (sid, _amb_url)
+                    self._track_solver_finalizer(sid, _amb_url)
+                else:
+                    self._untrack_solver_finalizer(sid)
                 logger.info("FlareSolverr: session reuse unavailable; solving "
                             "statelessly (slower on challenge-protected sites).")
             return self._solver_session or None
 
     async def close_solver_session(self) -> None:
-        """Destroy the reused browser session, if one was created."""
-        if not self._solver_session:
+        """Destroy the reused browser session, if one was created.
+
+        HC-LC-04/06/07/08: the pointer swap happens under the create lock
+        (a racing ensure cannot lose its new sid, and an in-flight create
+        finishes first); the `""` failed-create sentinel resets to None
+        so the next ensure retries; the sid moves to `_pending_destroy`
+        BEFORE the network call and only clears on an acknowledged
+        destroy — an unacknowledged destroy is WARNING-logged and a
+        later close retries the same sid. One close drains BOTH a pending
+        destroy and a live session (and the `""` sentinel) — pending and
+        live can coexist after a rejection race."""
+        while True:
+            async with self._solver_create_lock_obj():
+                if self._solver_pending_destroy is not None:
+                    sid, url = self._solver_pending_destroy
+                elif self._solver_session == "":
+                    self._solver_session = None
+                    self._solver_session_url = None
+                    self._solver_session_established = False
+                    return
+                elif not self._solver_session:
+                    return
+                else:
+                    sid, url = self._solver_session, self._solver_session_url
+                    self._solver_pending_destroy = (sid, url)
+                    self._solver_session = None
+                    self._solver_session_url = None
+                    self._solver_session_established = False
+            if await self._destroy_solver_session(sid, url):
+                if self._solver_pending_destroy == (sid, url):
+                    self._solver_pending_destroy = None
+                continue  # drain a coexisting live session / sentinel
+            # Keep the pending sid for the next close, and make sure the
+            # dropped-fetcher finalizer knows about it (HC-LC-08/10).
+            self._solver_pending_destroy = (sid, url)
+            self._track_solver_finalizer(sid, url)
             return
-        sid, self._solver_session = self._solver_session, None
-        try:
-            await self._solver_cmd(
-                {"cmd": "sessions.destroy", "session": sid},
-                ClientTimeout(total=15),
-            )
-        except Exception as e:  # best effort; a leaked session self-expires
-            logger.debug(f"FlareSolverr: session cleanup skipped: {e}")
 
     async def _fetch_flaresolverr(self, url: str) -> tuple[str | None, bytes | None, str, int | None]:
         if not self._solver_enabled:
             return None, None, '', None
 
         sid = await self._ensure_solver_session()
+        # Capture the owner NOW (HC-LC-03): by rejection time the tracked
+        # url field may already belong to a newer session.
+        _sid_url = self._solver_session_url if sid else None
         logger.info(f"FlareSolverr: Solving challenge{' (session)' if sid else ''}...")
         payload = {
             "cmd": "request.get",
@@ -4043,17 +4464,55 @@ class NetworkFetcher:
             timeout = ClientTimeout(total=self._solver_timeout + 10)
             async with self._solver_request_lock():
                 data = await self._solver_cmd(payload, timeout)
-            if data is None:
+            if data is None and sid:
+                # Owner unreachable (session-scoped commands no longer
+                # fail over to a solver that never owned the sid): drop
+                # identity-checked, park the sid as pending-destroy for
+                # the next close, and retry this URL statelessly once on
+                # the full endpoint list.
+                logger.warning("FlareSolverr: owning endpoint unreachable "
+                               "for this session; retrying statelessly.")
+                if self._solver_session == sid:
+                    self._solver_session = None
+                    self._solver_session_url = None
+                    self._solver_session_established = False
+                if self._solver_pending_destroy is None:
+                    self._solver_pending_destroy = (sid, _sid_url)
+                stateless = {k: v for k, v in payload.items() if k != "session"}
+                async with self._solver_request_lock():
+                    data = await self._solver_cmd(stateless, timeout)
+                if data is None:
+                    return None, None, '', None
+            elif data is None:
                 return None, None, '', None
             if data.get("status") != "ok":
                 message = str(data.get("message") or "")
+                if message == "BODY_TOO_LARGE":
+                    # Solver envelope cap tripped in _solver_cmd: the
+                    # target body is past max_body_bytes by construction.
+                    return None, None, 'text/html', 413
                 # A stale/expired reused session must not poison the rest of the
                 # batch: drop it and retry this URL statelessly exactly once.
                 if sid and ("session" in message.lower()
                             or "not found" in message.lower()):
                     logger.warning("FlareSolverr: session rejected; retrying "
                                    "statelessly and dropping the session.")
-                    self._solver_session = None
+                    # HC-LC-02/03: identity-checked clear (a newer session
+                    # created meanwhile must survive) + one best-effort
+                    # destroy of the captured sid BEFORE dropping the
+                    # handle, so the server gets its chance to release the
+                    # browser even when this process believes it is gone.
+                    _old_sid, _old_url = sid, _sid_url
+                    if self._solver_session == _old_sid:
+                        self._solver_session = None
+                        self._solver_session_url = None
+                        self._solver_session_established = False
+                    if not await self._destroy_solver_session(
+                            _old_sid, _old_url) \
+                            and self._solver_pending_destroy is None:
+                        # Pending coexists with a newer live session; the
+                        # close loop drains both (HC-LC-08 follow-up).
+                        self._solver_pending_destroy = (_old_sid, _old_url)
                     stateless = {k: v for k, v in payload.items() if k != "session"}
                     async with self._solver_request_lock():
                         data = await self._solver_cmd(stateless, timeout)
@@ -4161,10 +4620,18 @@ class NetworkFetcher:
         logger.info(f"Fetching {url} with strategy: {strategy}")
 
         # SSRF entry gate: refuse non-http(s) / non-public targets before any
-        # strategy or preflight touches them (C1).
-        if self._ssrf_protected and not self.validate_url_target(url):
-            logger.warning(f"SSRF guard refused fetch target: {url}")
-            raise RuntimeError("SSRF_BLOCKED")
+        # strategy or preflight touches them (C1). Unresolvable hosts are
+        # refused too, but classified as fetch failures (FETCH_FAILED), not
+        # security refusals — a batch of dead hosts keeps its ledger and
+        # exit-1 semantics instead of flattening into an SSRF hard error.
+        if self._ssrf_protected:
+            _gate = self._ssrf_gate(url)
+            if _gate == "unresolvable":
+                logger.warning(f"SSRF guard: unresolvable fetch target: {url}")
+                raise RuntimeError("FETCH_FAILED")
+            if _gate != "ok":
+                logger.warning(f"SSRF guard refused fetch target: {url}")
+                raise RuntimeError("SSRF_BLOCKED")
 
         # Preflight validation (raises CF_COOKIE_EXPIRED / PREFLIGHT_ERROR /
         # SSRF_BLOCKED with the specific cause).
@@ -4259,14 +4726,39 @@ class NetworkFetcher:
         None, or returned an all-None tuple — so the strategy chain can move
         on without confusing a None for a successful fetch.
         """
+        # Plugin code is third-party: bound every call by the fetch
+        # timeout and the body cap, exactly like a built-in leg. A
+        # hanging plugin must not hang the chain, and an oversize plugin
+        # body must not bypass max_body_bytes.
+        _timeout = self._timeout or 30
         for name, fn in self.plugin_fetchers.items():
             try:
-                out = fn(url)
-                if asyncio.iscoroutine(out):
-                    out = await out
+                if asyncio.iscoroutinefunction(fn):
+                    out = await asyncio.wait_for(fn(url), timeout=_timeout)
+                else:
+                    # Sync callable: run off-loop (daemon executor) so the
+                    # timeout can fire and a hung plugin cannot hang the
+                    # chain — or interpreter exit (AF-06).
+                    out = await asyncio.wait_for(
+                        asyncio.get_running_loop().run_in_executor(
+                            _PLUGIN_EXECUTOR, fn, url),
+                        timeout=_timeout)
+                    if inspect.isawaitable(out):
+                        out = await asyncio.wait_for(out, timeout=_timeout)
                 if out is None:
                     continue
                 text, binary, ctype, status = self._normalize_fetch(out)
+                if binary is not None and len(binary) > self._max_body_bytes:
+                    logger.warning(
+                        f"Plugin fetcher '{name}' body exceeds "
+                        f"max_body_bytes ({self._max_body_bytes}); refusing.")
+                    continue
+                if text is not None and len(
+                        str(text).encode("utf-8", "ignore")) > self._max_body_bytes:
+                    logger.warning(
+                        f"Plugin fetcher '{name}' body exceeds "
+                        f"max_body_bytes ({self._max_body_bytes}); refusing.")
+                    continue
                 if text is not None or binary is not None:
                     logger.info(f"Plugin fetcher '{name}' succeeded for {url}")
                     return text, binary, ctype, status
@@ -4431,11 +4923,43 @@ class DocumentParser:
             return "", {"parser": "failed", "error": str(e)}
 
     @staticmethod
-    async def parse_docx(binary: bytes) -> tuple[str, dict[str, Any]]:
-        """Extract text from DOCX."""
+    def _zip_declared_sizes(binary: bytes) -> dict[str, int] | None:
+        """Map member name -> DECLARED uncompressed size for a zip archive,
+        or None when *binary* is not a readable zip. Declared sizes are
+        read from central-directory headers without decompressing a byte,
+        so callers can refuse a zip-bomb before any parser touches it."""
+        try:
+            with zipfile.ZipFile(io.BytesIO(binary)) as zf:
+                return {info.filename: info.file_size for info in zf.infolist()}
+        except Exception:
+            return None
+
+    @staticmethod
+    async def parse_docx(binary: bytes,
+                         max_bytes: int = 20_000_000) -> tuple[str, dict[str, Any]]:
+        """Extract text from DOCX.
+
+        Zip-bomb guard (pre-decompression): python-docx would happily
+        inflate a crafted `word/document.xml` far past the fetched-body
+        cap, so the declared sizes of every XML/rels member — the parts
+        a paragraph walk actually inflates — are checked against
+        *max_bytes* (network.max_body_bytes at call sites) BEFORE the
+        document is opened. Oversize is a loud parse failure, not a
+        silent truncation."""
         DocumentParser._import_binary_parsers()
         if not DOCX_AVAILABLE:
             return "", {"parser": "failed", "error": "python-docx not installed"}
+        _sizes = DocumentParser._zip_declared_sizes(binary)
+        if _sizes is not None:
+            _xml_total = sum(sz for name, sz in _sizes.items()
+                             if name.endswith((".xml", ".rels")))
+            _xml_max = max((sz for name, sz in _sizes.items()
+                            if name.endswith((".xml", ".rels"))), default=0)
+            if _xml_total > max_bytes or _xml_max > max_bytes:
+                return "", {"parser": "failed",
+                            "error": f"DOCX_TOO_LARGE: declared XML size "
+                                     f"{_xml_total} exceeds "
+                                     f"max_body_bytes ({max_bytes})"}
         try:
             doc = DocumentParser._docx.Document(io.BytesIO(binary))
             paragraphs = [p.text for p in doc.paragraphs if p.text.strip()]
@@ -4446,21 +4970,56 @@ class DocumentParser:
             return "", {"parser": "failed", "error": str(e)}
 
     @staticmethod
-    async def parse_epub(binary: bytes) -> tuple[str, dict[str, Any]]:
-        """Extract text from EPUB."""
+    async def parse_epub(binary: bytes,
+                         max_bytes: int = 20_000_000) -> tuple[str, dict[str, Any]]:
+        """Extract text from EPUB.
+
+        Zip-bomb guards (pre-decompression, *max_bytes* =
+        network.max_body_bytes): ebooklib inflates members during
+        `read_epub`, so when the DECLARED size of the document members
+        alone exceeds the cap the ebooklib path is skipped entirely and
+        the zipfile fallback extracts what fits under a cumulative
+        budget. Both paths check declared sizes before reading and keep
+        a running total — a book of many sub-cap chapters is bounded in
+        aggregate, not just per member."""
         DocumentParser._import_binary_parsers()
-        if EPUB_AVAILABLE:
+        _sizes = DocumentParser._zip_declared_sizes(binary) or {}
+        _doc_suffixes = (".xhtml", ".html", ".htm")
+        _doc_total = sum(sz for name, sz in _sizes.items()
+                         if name.lower().endswith(_doc_suffixes))
+        _total_declared = sum(_sizes.values())
+        # ebooklib inflates EVERY member (images/fonts/OPF included) while
+        # parsing, so a bomb hiding in a non-document member would sail
+        # past the document-only budget: past 4x the cap of total declared
+        # bytes, skip ebooklib entirely for the capped zipfile fallback
+        # (which never inflates non-document members).
+        if EPUB_AVAILABLE and _doc_total <= max_bytes \
+                and _total_declared <= max_bytes * 4:
             try:
                 # Use ebooklib to parse
                 book = DocumentParser._epub.read_epub(io.BytesIO(binary))
                 text_parts = []
+                _extracted = 0
                 for item in book.get_items():
                     if item.get_type() == 9:  # ITEM_DOCUMENT
+                        # Pre-decompression size via the archive map
+                        # (ebooklib item names are href-relative, so match
+                        # on basename as well as full member name).
+                        _fname = str(getattr(item, "file_name", "") or "")
+                        _declared = _sizes.get(_fname)
+                        if _declared is None:
+                            _base = _fname.rsplit("/", 1)[-1]
+                            _declared = next(
+                                (sz for name, sz in _sizes.items()
+                                 if name.rsplit("/", 1)[-1] == _base), 0)
+                        if _declared > max_bytes:
+                            continue
                         # Extract text from XHTML using regex
                         content = item.get_content().decode('utf-8', errors='ignore')
-                        # Zip-bomb guard: a member decompressing far beyond
-                        # the (already size-capped) archive is skipped.
-                        if len(content) > 20_000_000:
+                        if len(content) > max_bytes:
+                            continue
+                        _extracted += len(content)
+                        if _extracted > max_bytes:
                             continue
                         # Simple tag stripping
                         content = re.sub(r'<script[^>]*>.*?</script>', '', content, flags=re.DOTALL)
@@ -4474,17 +5033,27 @@ class DocumentParser:
             except Exception as e:
                 logger.error(f"EPUB parsing failed: {e}")
                 # Fall through to zipfile fallback
-        else:
+        elif not EPUB_AVAILABLE:
             logger.error("EPUB parsing skipped: ebooklib not installed.")
+        else:
+            logger.info("EPUB declared member sizes exceed max_body_bytes; "
+                        "using capped zipfile fallback.")
         # Fallback to zipfile (works without ebooklib)
         try:
             with zipfile.ZipFile(io.BytesIO(binary)) as zf:
                 text_parts = []
+                _extracted = 0
                 for name in zf.namelist():
-                    if name.endswith('.xhtml') or name.endswith('.html'):
-                        # Zip-bomb guard: refuse members whose declared
-                        # uncompressed size is implausible before reading.
-                        if zf.getinfo(name).file_size > 20_000_000:
+                    if name.lower().endswith(('.xhtml', '.html', '.htm')):
+                        # Zip-bomb guards BEFORE reading: per-member
+                        # declared size, plus a cumulative budget across
+                        # members (many sub-cap chapters must not sum to
+                        # an unbounded book).
+                        _declared = zf.getinfo(name).file_size
+                        if _declared > max_bytes:
+                            continue
+                        _extracted += _declared
+                        if _extracted > max_bytes:
                             continue
                         content = zf.read(name).decode('utf-8', errors='ignore')
                         content = re.sub(r'<[^>]+>', ' ', content)
@@ -4570,33 +5139,34 @@ class DocumentParser:
         return (content or "").strip(), {"parser": "text"}
 
     @staticmethod
-    async def parse_binary(content_type: str, binary: bytes) -> tuple[str, dict[str, Any]]:
-        """Route binary to appropriate parser based on content type."""
-        parsers = {
-            'application/pdf': DocumentParser.parse_pdf,
-            'application/vnd.openxmlformats-officedocument.wordprocessingml.document': DocumentParser.parse_docx,
-            'application/epub+zip': DocumentParser.parse_epub,
-        }
+    async def parse_binary(content_type: str, binary: bytes,
+                           max_bytes: int = 20_000_000) -> tuple[str, dict[str, Any]]:
+        """Route binary to appropriate parser based on content type.
 
-        parser = parsers.get(content_type)
-        if parser:
-            return await parser(binary)
-        else:
-            # Unknown binary: consult plugin parsers keyed by content type,
-            # then try to decode as text.
-            plugin = DocumentParser._plugin_parsers.get(content_type)
-            if plugin is not None:
-                try:
-                    text, meta = plugin(binary)
-                    return text, dict(meta or {})
-                except Exception as e:
-                    logger.warning(f"Plugin parser {content_type!r} failed: {e}")
+        *max_bytes* (network.max_body_bytes at call sites) bounds DOCX/
+        EPUB decompression; PDF has its own page-streaming extraction."""
+        if content_type == 'application/pdf':
+            return await DocumentParser.parse_pdf(binary)
+        if content_type == ('application/vnd.openxmlformats-officedocument.'
+                            'wordprocessingml.document'):
+            return await DocumentParser.parse_docx(binary, max_bytes)
+        if content_type == 'application/epub+zip':
+            return await DocumentParser.parse_epub(binary, max_bytes)
+        # Unknown binary: consult plugin parsers keyed by content type,
+        # then try to decode as text.
+        plugin = DocumentParser._plugin_parsers.get(content_type)
+        if plugin is not None:
             try:
-                text = binary.decode('utf-8', errors='ignore')
-                return text, {"parser": "binary_as_text"}
+                text, meta = plugin(binary)
+                return text, dict(meta or {})
             except Exception as e:
-                # Surface the real error instead of a silent generic one (D1).
-                return "", {"parser": "unknown_binary", "error": f"Cannot parse: {e}"}
+                logger.warning(f"Plugin parser {content_type!r} failed: {e}")
+        try:
+            text = binary.decode('utf-8', errors='ignore')
+            return text, {"parser": "binary_as_text"}
+        except Exception as e:
+            # Surface the real error instead of a silent generic one (D1).
+            return "", {"parser": "unknown_binary", "error": f"Cannot parse: {e}"}
 
 # =============================================================================
 # 6. SEMANTIC CHUNKER
@@ -5286,12 +5856,37 @@ class WebSearchProvider:
         # Plugin-provided discovery backends form the tail of the fallback
         # chain (built-ins first). A plugin provider is a callable
         # `search(query, max_results) -> list[SearchResult]`, optionally async.
+        # Plugin providers are third-party code: bound them by the fetch
+        # timeout and cap what they hand back (count + field sizes), so a
+        # hanging or flooding provider cannot stall/starve discovery.
+        _ptimeout = getattr(self.fetcher, "_timeout", None) or 30
+
+        def _materialize(_res):
+            # Bounded materialization (AF-05): islice stops after
+            # max_results items, so a lazy/infinite iterable cannot hang
+            # discovery past the timeout that wraps this call.
+            return [
+                SearchResult(title=str(r.title)[:8192],
+                             url=str(r.url)[:8192])
+                for r in islice(iter(_res or []), max_results)
+            ]
+
         for label, backend in self.plugin_providers.items():
             try:
-                res = backend(query, max_results)
-                if inspect.isawaitable(res):
-                    res = await res
-                results = list(res or [])
+                _loop = asyncio.get_running_loop()
+                if asyncio.iscoroutinefunction(backend):
+                    res = await asyncio.wait_for(
+                        backend(query, max_results), timeout=_ptimeout)
+                else:
+                    res = await asyncio.wait_for(
+                        _loop.run_in_executor(
+                            _PLUGIN_EXECUTOR, backend, query, max_results),
+                        timeout=_ptimeout)
+                    if inspect.isawaitable(res):
+                        res = await asyncio.wait_for(res, timeout=_ptimeout)
+                results = await asyncio.wait_for(
+                    _loop.run_in_executor(_PLUGIN_EXECUTOR, _materialize, res),
+                    timeout=_ptimeout)
                 if results:
                     logger.info(
                         f"Discovery plugin provider '{label}' returned "
@@ -5637,14 +6232,14 @@ class HoardCore:
                 parser_meta.update(pdf_meta)
                 parser_meta["content_type"] = "application/pdf"
             elif ext == ".docx":
-                markdown, doc_meta = await DocumentParser.parse_docx(data)
+                markdown, doc_meta = await DocumentParser.parse_docx(data, max_local)
                 parser_meta.update(doc_meta)
                 parser_meta["content_type"] = (
                     "application/vnd.openxmlformats-officedocument."
                     "wordprocessingml.document"
                 )
             elif ext == ".epub":
-                markdown, epub_meta = await DocumentParser.parse_epub(data)
+                markdown, epub_meta = await DocumentParser.parse_epub(data, max_local)
                 parser_meta.update(epub_meta)
                 parser_meta["content_type"] = "application/epub+zip"
             else:  # .txt / .md
@@ -8079,7 +8674,9 @@ class HoardCore:
                 parser_meta.update(html_meta)
                 parser_meta['source_type'] = 'html'
         elif binary:
-            markdown, bin_meta = await self.parser.parse_binary(content_type, binary)
+            markdown, bin_meta = await self.parser.parse_binary(
+                content_type, binary,
+                getattr(self.fetcher, "_max_body_bytes", 20_000_000))
             parser_meta.update(bin_meta)
             parser_meta['source_type'] = 'binary'
             parser_meta['binary_path'] = binary_path

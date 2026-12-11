@@ -279,6 +279,8 @@ def test_close_destroys_the_session(tmp_path, monkeypatch):
     def handler(_url, payload):
         if payload.get("cmd") == "sessions.create":
             return {"status": "ok", "session": payload.get("session")}
+        if payload.get("cmd") == "sessions.destroy":
+            return {"status": "ok"}
         return {"status": "ok", "solution": {
             "status": 200, "url": payload["url"],
             "headers": {"Content-Type": "text/html"}, "response": "x"}}
@@ -319,9 +321,11 @@ def test_secondary_endpoint_takes_over_when_primary_is_dead(tmp_path, monkeypatc
     attempted = [u for u, _c in fake.commands]
     assert attempted[0] == "http://localhost:8191/v1", attempted
     assert good in attempted
-    # Both endpoints are attempted, in order; the healthy one answers.
+    # HC-LC-01: the session was created on the secondary, so request.get
+    # routes to the OWNING endpoint only — the dead primary is not
+    # retried per command (and cannot answer session-scoped commands).
     gets = [u for u, c in fake.commands if c.get("cmd") == "request.get"]
-    assert gets == ["http://localhost:8191/v1", good], gets
+    assert gets == [good], gets
 
 
 def test_solver_urls_appends_to_the_primary_never_replaces_it(tmp_path):

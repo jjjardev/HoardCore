@@ -11,7 +11,13 @@ from tests.conftest import TempConfig
 
 def _fetcher(tmp_path, overrides=None):
     cfg = TempConfig(str(tmp_path), overrides)
-    return hc.NetworkFetcher(cfg)
+    f = hc.NetworkFetcher(cfg)
+    # Fake-host leg doubles (http://x/): the SSRF gate is fail-closed on
+    # unresolvable hosts, so leg-selection tests disable it explicitly.
+    # The gate itself is pinned in tests/test_security_hardening.py and
+    # the CLI subprocess SSRF tests.
+    f._ssrf_protected = False
+    return f
 
 
 def test_fast_uses_only_aiohttp(tmp_path):

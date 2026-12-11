@@ -3,6 +3,48 @@
 All notable changes to this project are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## HoardCore v0.18.1
+
+Security-hardening and FlareSolverr session-lifecycle fix round from the
+2026-12-11 read-only swarm audits (NET-01–08; HC-LC-01–12), each finding
+reproduced before fixing and pinned by a regression test; a second
+verification swarm's refutations (AF-01–07, RG-01–24) are folded in.
+
+### Fixed
+- **SSRF gate is fail-closed.** Unresolvable hosts are refused (classified
+  as fetch failures — exit 1 with ledger — not SSRF hard errors); trailing-
+  dot FQDNs (`metadata.google.`) are normalized before the blocklist, and
+  embedded-IPv4 encodings (NAT64, IPv4-compatible/translated, 6to4, Teredo,
+  ISATAP) are refused when the embedded address is private.
+- **Auth cookies scoped to host AND scheme.** An https→http same-host
+  redirect hop no longer carries the cookie string in cleartext (aiohttp
+  and curl_cffi legs; curl cookies are recomputed per hop).
+- **Archive decompression caps.** DOCX declared XML sizes and EPUB member
+  sizes (now cumulative, total-archive budget for ebooklib) are checked
+  against `network.max_body_bytes` before inflating; an over-cap DOCX
+  fails extraction rather than truncating.
+- **Streaming body caps.** The curl_cffi child and the FlareSolverr reply
+  envelope stream under the cap (oversize aborts the drip immediately)
+  instead of materializing the body before measuring it.
+- **Plugin bounds.** Plugin fetchers/providers are timeout-bounded and
+  body/result-capped like built-in legs; sync plugins run on daemon
+  threads so a hung plugin cannot hang the chain or process exit.
+- **Solver sessions have an owning endpoint and a verified destroy.**
+  Session commands route only to the creating solver; ambiguous timeouts
+  and HTTP errors never replay create/destroy (a create answered with an
+  error status still fails over); `sessions.destroy` is verified —
+  unacknowledged destroys warn (sid + endpoint) and retry on the next
+  close instead of being forgotten; rejected sessions are
+  destroy-attempted before the stateless retry without clobbering a newer
+  session; session ids are collision-resistant across processes; a
+  dropped library fetcher gets one best-effort synchronous destroy from a
+  weakref finalizer (`aclose()` remains the supported release path).
+
+### Added
+- `tests/test_security_hardening.py` (NET/AF regressions),
+  HC-LC lifecycle tests in `tests/test_solver_lifecycle.py`, and
+  skill-contract assertions for the new manual promises. 473 tests.
+
 ## HoardCore v0.18.0
 
 Fix round from the 2026-12-06 TAM-style audit (full findings in

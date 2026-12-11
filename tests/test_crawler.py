@@ -80,6 +80,8 @@ def test_parse_sitemap_extracts_and_dedupes(monkeypatch):
         return _FakeSession(FakeResp(200, xml))
 
     monkeypatch.setattr(hoardcore.aiohttp, "ClientSession", fake_session)
+    monkeypatch.setattr(hc.NetworkFetcher, "validate_url_target",
+                        staticmethod(lambda _u: True))
     planner = hc.CrawlerPlanner(TempConfig("/tmp/parse-dedupe"))
     out = asyncio.run(planner.parse_sitemap("https://a.test/sitemap.xml"))
     assert out == ["https://a.test/p1", "https://a.test/p2"]
@@ -138,6 +140,8 @@ def test_get_robots_urls_parses_sitemap_directives(monkeypatch):
     import hoardcore
 
     monkeypatch.setattr(hoardcore.aiohttp, "ClientSession", fake_session)
+    monkeypatch.setattr(hc.NetworkFetcher, "validate_url_target",
+                        staticmethod(lambda _u: True))
     planner = hc.CrawlerPlanner(TempConfig("/tmp/robots", {"crawler.respect_robots": True}))
     out = asyncio.run(planner.get_robots_urls("https://a.test"))
     assert out == ["https://a.test/bigmap.xml"]

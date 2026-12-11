@@ -294,6 +294,26 @@ def test_solver_urls_appends_and_never_replaces():
                               "http://second:8191/v1", "http://third:8191/v1"]
 
 
+def test_security_and_solver_lifecycle_promises_are_executable():
+    """RG-23 (verification round): the hardened SSRF/solver behaviours the
+    manual now promises must hold executably, and the manual must keep
+    promising them (fail-closed gate, owner-only session routing,
+    verified+retried destroy, DOCX over-cap failure)."""
+    for phrase in ("fail-closed", "route ONLY to the endpoint that created it",
+                   "retried on the next close",
+                   "fails extraction rather than truncating"):
+        assert phrase in SKILL, f"skill.md lost its promise: {phrase!r}"
+    # Embedded-IPv4 encodings are refused (manual #10 SSRF paragraph).
+    assert hc.NetworkFetcher._is_public_ip("64:ff9b::a9fe:a9fe") is False
+    assert hc.NetworkFetcher._is_public_ip("::ffff:0:a9fe:a9fe") is False
+    assert hc.NetworkFetcher._is_public_ip("2606:4700:4700::5efe:a9fe:a9fe") is False
+    # Unresolvable is refused (fail-closed), not waved through. (The
+    # reason function, not the patchable bool gate — other suites replace
+    # validate_url_target with doubles.)
+    assert hc.NetworkFetcher._validate_url_target_reason(
+        "https://nonexistent.invalid/") in ("unresolvable", "blocked")
+
+
 def test_sitemap_index_recursion_default_is_three():
     """Manual #8: a sitemap index is recursed (crawler.sitemap_index_depth)."""
     assert hc.ConfigManager._defaults(None)["crawler"]["sitemap_index_depth"] == 3

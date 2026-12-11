@@ -398,6 +398,9 @@ def _solver_fetcher(tmp_path):
         return "sid123"
 
     fetcher._ensure_solver_session = fake_ensure  # type: ignore[method-assign]
+    # Fake solver hosts (t.test) are unresolvable and the SSRF gate is
+    # fail-closed; these tests pin solver-body handling, not the gate.
+    fetcher._ssrf_protected = False
     return fetcher
 
 
