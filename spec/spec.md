@@ -4,8 +4,8 @@
 |---|---|
 | Artifact | HoardCore v0.18.1 codebase, agent manual and human docs unified into one coherent structure (brownfield-fix) |
 | Date | 2026-12-25 |
-| Status | FROZEN (revision 6) |
-| Decisions | 38 (D1 to D38), 0 OPEN |
+| Status | FROZEN (revision 7) |
+| Decisions | 39 (D1 to D39), 0 OPEN |
 | Completeness at draft | 100% |
 | Skill version | 0.10.0 |
 | Author | jjjarder |
@@ -31,7 +31,7 @@ Written for the AI Builder implementing this refactor. The human reviewer reads 
 ### 1.2 Non-Goals
 - NG-1. Do not split `hoardcore.py` into a multi-module package. (D2)
 - NG-2. Do not add or remove any CLI action, flag or config key, or change documented defaults or exit codes; restoring documented behavior and the bounded CC1–CC13 defect fixes are the explicit in-scope exception. (D1) (D23) (D26) (D30) (D33)
-- NG-3. Do not bump the version, publish a GitHub release or push commits; the Oracle handles pushing. (D5)
+- NG-3. No version bump, tag or push by the agent unless the Oracle issues an explicit release override; D39 supersedes D5 for v0.18.2. (D5) (D39)
 - NG-4. Do not rewrite research `artifacts/` or `CHANGELOG.md` history. (D1)
 - NG-5. Do not lower coverage, lint, security or type-check thresholds. (D6)
 - NG-6. Do not perform the recorded deferrals: large behavior-bearing decompositions, argv/config error-path changes beyond CC3, high-churn test reorganization, or optional-dep skip consolidation. (D11) (D16) (D18) (D27)
@@ -133,6 +133,7 @@ Index of all decisions; full entries live in `decisions.md`.
 - D36 mechanically gated 77% coverage floor (§3.3, §7)
 - D37 ops/code gate set extension (§3.3, §7)
 - D38 cold-sweep code and documentation polish (§3.1, §3.3, §4)
+- D39 Oracle release override for v0.18.2 (§1.2)
 
 ## 7. Acceptance Criteria
 

@@ -3,6 +3,36 @@
 All notable changes to this project are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## HoardCore v0.18.2
+
+Spotless unified-structure refactor plus correctness/security hardening from
+the three cold review sweeps — no new CLI actions, flags, config keys or
+default values (FROZEN amendment `spec/spec.md` revision 7, D1–D39).
+
+- **Single-file engine (`hoardcore.py`):** sequential 1..12 section spine with
+  module TOC, uniform banners, docstrings, comment hygiene (opaque review tags
+  and changelog-in-comments removed), and deduplicated helpers
+  (`_DOCUMENTS_DDL`, `_write_vector_rows`, `_fetched_at_by_url`,
+  `_parse_sitemap_xml`, exit-code helpers).
+- **Unified docs:** re-outlined `skill.md` (top-level Output contract, 15
+  per-action headings, agent-side depth-preset conventions), `README.md`
+  (`Hardcore Research Loop`, exact exit codes, flags/config parity) and
+  `AGENTS.md`, with one invocation convention and terminology.
+- **Correctness/security (CC1–CC13 + AC1–AC4):** refused binaries no longer
+  persisted, NFKC/typography-proof verify candidate shortlisting, flag-first
+  argv normalization, task-local solver session routing and pending-destroy
+  queue, explicit HTTP-error status handling, FTS pool scaling with SQL
+  variable batching, empty vault-name refusal, `--json` error documents,
+  explicit-zero anchor config, lint backtick offsets, migration pool page
+  size, and no-redirect solver POSTs (async + finalizer). Each defect has a
+  focused regression in `tests/test_spotless_regressions.py`.
+- **Ops/gates:** least-privilege CI/release permissions, `release.needs:
+  [test, bench]`, `SHA256SUMS`, CC-regression map gate, 77% coverage floor,
+  prerelease-tag and required-badge version checks, `make discover QUERY=...`,
+  and local config header/override annotations.
+- **Verification:** `make check` green (491 tests, 78.69% coverage, ruff,
+  bandit, pyright, version sync, CC-regression map, vector bench).
+
 ## HoardCore v0.18.1
 
 Security-hardening and FlareSolverr session-lifecycle fix round from the

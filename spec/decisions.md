@@ -6,7 +6,7 @@ Skill version: 0.10.0
 Completeness history: R1 100%
 
 Status: FROZEN
-Decisions: 38 total, 0 OPEN
+Decisions: 39 total, 0 OPEN
 
 ## Supersession Index
 
@@ -22,6 +22,7 @@ immutable and append-only per TAM, and this index resolves every contradiction:
 - D24 (defer CC13) -> D26 (fix CC13 with `allow_redirects=False`).
 - D22 (verdict sync) -> D29 (re-adjudicated CS6, SK8, SK12, SK13, SK14, CC13).
 - D21 (70% coverage floor in gate description) -> D36 (77% mechanically gated in Makefile/CI/release/pyproject).
+- D5 (no version bump / no push by agent) -> D39 (Oracle explicitly instructed "release it" at v0.18.2).
 
 - D1 [DECIDED] Lane is brownfield-fix (existing artifact, no new behavior); the contract is the pinned v0.18.1 baseline plus this compressed amendment — source: seed + setup, round 0
 - D2 [DECIDED] Keep `hoardcore.py` as the single-file engine; refactor internal structure, naming and comment hygiene only — source: Q1, round 1
@@ -61,3 +62,4 @@ immutable and append-only per TAM, and this index resolves every contradiction:
 - D36 [DECIDED] Amend AC-1's coverage floor enforcement: set `--cov-fail-under=77` in `Makefile` `coverage`, CI and release test steps, and `fail_under = 77` in `pyproject.toml`, so ≥77% is mechanically gated everywhere — source: cold ops/conformance sweep SO10, round 4
 - D37 [DECIDED] Extend the ops/code gate set in §3.3.4: workflow-level `contents: read` with `contents: write` only on `release`, `release.needs: [test, bench]`, checksum asset named `SHA256SUMS`, CC-regression check wired into `make check`/CI/release with 13-unique-name enforcement, `check_version.py` prerelease-tag and badge enforcement, and `tools/bench_vector.py` tempdir/help hygiene — source: cold ops/conformance sweep SO1–SO4, SO8, SO9, round 4
 - D38 [DECIDED] Apply the cold sweep's code and documentation polish: gate the verify `hc_norm` completeness fallback on zero fast-probe candidates, batch `_fetched_at_by_url` by `_MAX_SQL_VARIABLES`, restore baseline `vec_pool` (remove the unapproved AC-5 deviation), correct `--force`/`--artifact`/`_QUICKSTART`/`barrier_classes` wording, no-redirect opener in `_solver_destroy_sync`, strip remaining opaque ticket tags and broken comments, place `_SOLVER_ROUTE` in §5 and derive `_HELP_VALUED`, and fix all SD1–SD12 / DD3–DD7 documentation drifts — source: cold code/docs sweeps SC1–SC12, SD1–SD12, DD3–DD7, round 4
+- D39 [DECIDED] Oracle override of D5: explicit "release it" instruction and version choice `0.18.2` — bump version once, tag `v0.18.2`, push main and tag, publish GitHub release with notes and test evidence — source: Oracle release instruction, round 5
