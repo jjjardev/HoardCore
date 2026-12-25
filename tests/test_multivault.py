@@ -8,18 +8,14 @@ and backward compatibility of a single vault name.
 import asyncio
 import os
 import sqlite3
+from functools import partial
 
 import pytest
 
 import hoardcore as hc
-from tests.conftest import TempConfig
+from tests.conftest import TempConfig, make_core, use_temp_config
 
-
-def _scraper(tmp_path, monkeypatch, names=("va", "vb")):
-    """HoardCore whose vaults are isolated under tmp_path."""
-    cfg = TempConfig(str(tmp_path))
-    monkeypatch.setattr(hc, "ConfigManager", lambda: cfg)
-    return hc.HoardCore(list(names))
+_scraper = partial(make_core, names=("va", "vb"))
 
 
 def _seed_vault(tmp_path, name, docs):
@@ -49,8 +45,7 @@ def test_multiple_names_build_primary_and_companions(tmp_path, monkeypatch):
 
 
 def test_single_name_backward_compat(tmp_path, monkeypatch):
-    cfg = TempConfig(str(tmp_path))
-    monkeypatch.setattr(hc, "ConfigManager", lambda: cfg)
+    use_temp_config(tmp_path, monkeypatch)
     scraper = hc.HoardCore("solo")
     assert scraper.vault_name == "solo"
     assert scraper.vault.vault_name == "solo"
@@ -59,8 +54,7 @@ def test_single_name_backward_compat(tmp_path, monkeypatch):
 
 
 def test_comma_list_string_splits_names(tmp_path, monkeypatch):
-    cfg = TempConfig(str(tmp_path))
-    monkeypatch.setattr(hc, "ConfigManager", lambda: cfg)
+    use_temp_config(tmp_path, monkeypatch)
     scraper = hc.HoardCore("career, negros_ai_jobs")
     assert len(scraper.vaults) == 2
     assert [v.vault_name for v in scraper.vaults] == ["career", "negros_ai_jobs"]

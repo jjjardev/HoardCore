@@ -11,7 +11,7 @@ import os
 import pytest
 
 import hoardcore as hc
-from tests.conftest import TempConfig
+from tests.conftest import make_core as _build_scraper
 
 
 def _make_artifact(tmp_path, name: str = "artifact.md", body: str = "") -> str:
@@ -19,14 +19,6 @@ def _make_artifact(tmp_path, name: str = "artifact.md", body: str = "") -> str:
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(body)
     return path
-
-
-def _build_scraper(tmp_path, monkeypatch):
-    """A HoardCore whose config is isolated into tmp_path."""
-    cfg = TempConfig(str(tmp_path))
-    monkeypatch.setattr(hc, "ConfigManager", lambda: cfg)
-    scraper = hc.HoardCore()
-    return scraper
 
 
 # --- fixtures with an already-ingested vault -----------------------------

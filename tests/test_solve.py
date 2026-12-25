@@ -11,13 +11,7 @@ import asyncio
 import json
 
 import hoardcore as hc
-from tests.conftest import TempConfig
-
-
-def _scraper(tmp_path, monkeypatch, overrides=None):
-    cfg = TempConfig(str(tmp_path), overrides or {})
-    monkeypatch.setattr(hc, "ConfigManager", lambda: cfg)
-    return hc.HoardCore()
+from tests.conftest import make_core as _scraper
 
 
 def _stub_hunt(scraper, front_texts: dict[str, list[str]]):

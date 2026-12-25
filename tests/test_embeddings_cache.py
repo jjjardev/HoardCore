@@ -16,6 +16,12 @@ import hoardcore as hc
 from tests.conftest import TempConfig
 
 
+@pytest.fixture(autouse=True)
+def isolated_home(tmp_path, monkeypatch):
+    """TH2: never let _engine() create ~/custom_models or ~/.cache/hoardcore."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+
 class _StubConfig:
     """Config stub exposing only the embeddings keys the engine reads."""
 

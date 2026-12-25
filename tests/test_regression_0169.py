@@ -14,7 +14,8 @@ import sys
 from pathlib import Path
 
 import hoardcore as hc
-from tests.conftest import FakeResp, TempConfig
+from tests.conftest import FakeResp, TempConfig, make_core, write_isolated_toml
+from tests.test_cli import _minimal_env
 
 REPO = Path(__file__).resolve().parent.parent
 MODULE = REPO / "hoardcore.py"
@@ -214,7 +215,7 @@ def test_flaresolverr_cookies_sent_as_list():
         async def __aexit__(self, *exc):
             return False
 
-        def post(self, url, json=None, timeout=None):  # noqa: A002
+        def post(self, url, json=None, timeout=None, **kwargs):  # noqa: A002
             captured.update(json or {})
             return _Resp()
 
@@ -421,9 +422,7 @@ def test_junk_detector_single_marker_short_page_passes():
 def test_xhtml_content_type_routes_through_html_cleaner(tmp_path, monkeypatch):
     """P2: application/xhtml+xml used to bypass clean_html and index raw
     markup via binary_as_text."""
-    cfg = TempConfig(str(tmp_path))
-    monkeypatch.setattr(hc, "ConfigManager", lambda: cfg)
-    scraper = hc.HoardCore()
+    scraper = make_core(tmp_path, monkeypatch)
 
     async def _fake_fetch(url, strategy):
         return (None,
@@ -455,9 +454,7 @@ def test_normalize_claim_keeps_glued_markers_as_content():
 def test_ingest_many_reports_one_error_per_url(tmp_path, monkeypatch):
     """P2: a URL failing twice used to yield duplicate error chunks, and a
     retry that succeeded left the stale error dict beside the real chunks."""
-    cfg = TempConfig(str(tmp_path))
-    monkeypatch.setattr(hc, "ConfigManager", lambda: cfg)
-    scraper = hc.HoardCore()
+    scraper = make_core(tmp_path, monkeypatch)
 
     async def _always_fail(url, strategy, force):
         return ([hc.Chunk(text=f"Network error: {url}",
@@ -598,22 +595,16 @@ def test_migrate_page_size_roundtrip(tmp_path):
 # CLI: --json, export, structured exit codes
 # ---------------------------------------------------------------------------
 
-def _run_cli(*args, cwd):
+def _run_cli(*args, cwd, env=None):
     return subprocess.run(
         [sys.executable, str(MODULE), *args],
         capture_output=True, text=True, timeout=180, cwd=str(cwd),
+        env=env if env is not None else _minimal_env(cwd),
     )
 
 
 def _isolated_root(tmp_path, extra: str = "") -> Path:
-    (tmp_path / "hoardcore.toml").write_text(
-        f"[storage]\nroot_dir = '{tmp_path / 'data'}'\n\n"
-        "[embeddings]\nenabled = true\nmode = 'sparse'\ndim = 64\n"
-        "hybrid_search = true\n\n"
-        "[network]\ndefault_strategy = 'fast'\nenable_preflight = false\n\n"
-        f"{extra}",
-        encoding="utf-8",
-    )
+    write_isolated_toml(tmp_path, extra)
     return tmp_path
 
 
@@ -643,7 +634,7 @@ def test_cli_export_writes_jsonl(tmp_path):
     seeded = subprocess.run(
         [sys.executable, "-c", seed], cwd=str(root),
         capture_output=True, text=True, timeout=120,
-        env={**os.environ, "PYTHONPATH": str(REPO)},
+        env=_minimal_env(root),
     )
     assert seeded.returncode == 0, seeded.stderr
 
@@ -660,9 +651,22 @@ def test_cli_export_writes_jsonl(tmp_path):
 
 def test_cli_ingest_all_failed_exits_one(tmp_path):
     root = _isolated_root(tmp_path)
+    # Stub DNS in the child via sitecustomize: the all-failed ledger must not
+    # depend on real DNS resolution (or on ambient network conditions).
+    stub = tmp_path / "dns_stub"
+    stub.mkdir()
+    (stub / "sitecustomize.py").write_text(
+        "import socket\n"
+        "def _nxdomain(*a, **k):\n"
+        "    raise socket.gaierror('stubbed nxdomain')\n"
+        "socket.getaddrinfo = _nxdomain\n",
+        encoding="utf-8",
+    )
+    env = _minimal_env(root)
+    env["PYTHONPATH"] = f"{stub}{os.pathsep}{REPO}"
     res = _run_cli("_", "--action", "ingest", "--strategy", "fast",
                    "--urls", "https://nx-a7x9.test/1,https://nx-a7x9.test/2",
-                   cwd=root)
+                   cwd=root, env=env)
     assert res.returncode == 1
     assert "INGEST LEDGER" in res.stdout
 

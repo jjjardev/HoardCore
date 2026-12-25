@@ -3,8 +3,10 @@ name: CI
 on:
   push:
     branches: [main]
-    tags: ['v*']
   pull_request:
+
+permissions:
+  contents: read
 
 jobs:
   test:
@@ -31,7 +33,9 @@ jobs:
       - name: Type check (pyright)
         run: pyright hoardcore.py --pythonpath $(which python)
       - name: Test
-        run: python -m pytest tests/ -q --cov=hoardcore --cov-fail-under=70
+        run: python -m pytest tests/ -q --cov=hoardcore --cov-fail-under=77
+      - name: CC regression map
+        run: python tools/check_cc_regressions.py
 
   bench:
     runs-on: ubuntu-latest

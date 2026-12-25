@@ -1,16 +1,17 @@
 # Makefile for HoardCore - Research Toolkit for AI Agents
 # Usage:
-#   make install   - Install all dependencies (including heavy PDF/DOCX parsers)
-#   make run       - Run a quick test scrape
-#   make discover  - Web-search + ingest (feed the crawl from a live query)
-#   make test      - Hybrid-search smoke test
-#   make clean     - Remove cached data, vault, and Python cache
+#   make install              - Lightweight editable install ([pdf,docx,epub,test]); OCR optional
+#   make run                  - Scrape a sample URL (https://example.com)
+#   make discover QUERY="..." - Live web search + ingest top results
+#   make test                 - Run the full pytest suite
+#   make clean                - Remove cached data, vault, and Python caches
 #
 # Set PYTHON to override the interpreter (defaults to python3.11).
 
-.PHONY: install run discover test bench clean lint audit typecheck coverage check version
+.PHONY: install run discover test bench clean lint audit typecheck coverage check version cc-regressions
 
 PYTHON ?= python3.11
+QUERY ?=
 
 install:
 	@echo "🔧 Installing HoardCore into a virtualenv..."
@@ -23,11 +24,12 @@ install:
 
 run:
 	@echo "🚀 Testing HoardCore on a sample URL..."
-	venv/bin/python hoardcore.py https://example.com --action scrape
+	venv/bin/python hoardcore.py scrape https://example.com
 
 discover:
+	@test -n "$(QUERY)" || { echo 'Usage: make discover QUERY="<search terms>"'; exit 1; }
 	@echo "🔎 Searching the web and ingesting top results..."
-	venv/bin/python hoardcore.py "_" --action discover --query "nothing here -- pass a query like 'negros renewable energy'"
+	venv/bin/python hoardcore.py discover --query "$(QUERY)"
 
 test:
 	@echo "🧪 Running HoardCore test suite (pytest)..."
@@ -46,17 +48,22 @@ typecheck:
 	venv/bin/python -m pyright hoardcore.py --pythonpath venv/bin/python
 
 coverage:
-	@echo "📊 Coverage report (fail under 70%)..."
-	venv/bin/python -m pytest tests/ -q --cov=hoardcore --cov-report=term-missing
+	@echo "📊 Coverage report (fail under 77%)..."
+	venv/bin/python -m pytest tests/ -q --cov=hoardcore --cov-report=term-missing --cov-fail-under=77
 
 version:
 	@echo "🔖 Version/changelog sync (same gate CI runs)..."
 	venv/bin/python tools/check_version.py
 
-# `make check` must mean the same thing locally as CI (ci.yml): version
-# sync + coverage floor + the bench perf ceiling are all part of it.
-check: lint audit typecheck coverage version bench
+# `make check` runs the same gate types as CI (ci.yml) on a single interpreter
+# with editable extras: lint, bandit, pyright, coverage floor, version sync,
+# and the bench perf ceiling.
+check: lint audit typecheck coverage version cc-regressions bench
 	@echo "✅ All gates green."
+
+cc-regressions:
+	@echo "🧪 Checking CC1–CC13 regression mappings..."
+	venv/bin/python tools/check_cc_regressions.py
 
 bench:
 	@echo "📐 Running vector-search benchmark (float32 vs int8 x page size)..."
@@ -67,4 +74,5 @@ clean:
 	rm -rf hoardcore_data/
 	rm -rf __pycache__/
 	rm -rf .pytest_cache/
+	rm -rf .ruff_cache/
 	@echo "✅ Clean complete. (hoardcore.toml is kept — delete it by hand if you want a pristine config.)"

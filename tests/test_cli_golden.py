@@ -8,14 +8,14 @@ changes) must keep this matrix green unchanged.
 """
 
 import json
-import os
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
-from tests.test_cli import MODULE, _isolated_toml, _run
+from tests.test_cli import MODULE, _isolated_toml, _minimal_env, _run
 
 
 @pytest.mark.parametrize("args,code", [
@@ -81,20 +81,20 @@ def test_golden_short_legacy_equivalence(tmp_path):
     assert _stable(short.stdout) == _stable(legacy.stdout)
 
 
-def test_skill_section_slicing():
+def test_skill_section_slicing(tmp_path):
     skill_text = (Path(__file__).resolve().parents[1] / "skill.md").read_text(
         encoding="utf-8")
-    full = _run("--print-skill")
+    full = _run("--print-skill", cwd=tmp_path)
     assert full.returncode == 0
     assert full.stdout == skill_text  # whole-file output stays identical
 
-    res = _run("--print-skill", "--skill-section", "verify")
+    res = _run("--print-skill", "--skill-section", "verify", cwd=tmp_path)
     assert res.returncode == 0, res.stderr
-    assert "programmatic audit" in res.stdout
-    assert "DECOMPOSE" not in res.stdout  # SIEGE body excluded
+    assert re.search(r"^#{1,6}\s+verify\b", res.stdout, re.M)
+    assert not re.search(r"^#{1,6}\s+.*\bsolve\b", res.stdout, re.M)
     assert len(res.stdout) < len(full.stdout)
 
-    bad = _run("--print-skill", "--skill-section", "nope", "--json")
+    bad = _run("--print-skill", "--skill-section", "nope", "--json", cwd=tmp_path)
     assert bad.returncode == 2
     assert json.loads(bad.stdout)["action"] == "print-skill"
 
@@ -102,8 +102,9 @@ def test_skill_section_slicing():
 def test_subprocess_coverage_pilot(tmp_path):
     """Subprocess coverage collection works for the CLI entry residue the
     in-process gate cannot see (cli_entry/__main__ path)."""
+    pytest.importorskip("coverage")
     cwd = _isolated_toml(tmp_path)
-    env = {**os.environ, "COVERAGE_FILE": str(tmp_path / ".coverage")}
+    env = _minimal_env(cwd, COVERAGE_FILE=str(tmp_path / ".coverage"))
     res = subprocess.run(
         [sys.executable, "-m", "coverage", "run", str(MODULE),
          "_", "--action", "stats", "--json"],

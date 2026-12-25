@@ -1,0 +1,704 @@
+{
+  "findings": [
+    {
+      "id": "CS1",
+      "class": "Omission",
+      "author": "code-structure",
+      "gate": "grep audit (section-banner/TOC check)",
+      "evidence": "hoardcore.py:2,63,205,212,576,5909,6017,9296",
+      "decision": "fix",
+      "finding": "No module TOC; fractional section numbers, duplicate `9.` banner, mixed `# ---` / `# ===` styles",
+      "suggested fix": "Add section index; renumber sequentially; unify banners"
+    },
+    {
+      "id": "CS2",
+      "class": "Hygiene",
+      "author": "code-structure",
+      "gate": "grep audit",
+      "evidence": "hoardcore.py:479,949,1228,1623,2161,3491,4784,5177,6204,6653,7977,8558,8621,9715",
+      "decision": "fix",
+      "finding": "~45 opaque historical review tags and version \"wired\" annotations",
+      "suggested fix": "Strip ticket/version prefixes, keep rationale"
+    },
+    {
+      "id": "CS3",
+      "class": "Hygiene",
+      "author": "code-structure",
+      "gate": "grep audit",
+      "evidence": "hoardcore.py:1442,3488,5731,7985,7988,8225,8830,10090,10561",
+      "decision": "fix",
+      "finding": "Inline changelog narratives (\"used to\", \"previously\")",
+      "suggested fix": "State current invariant"
+    },
+    {
+      "id": "CS4",
+      "class": "Complexity",
+      "author": "code-structure",
+      "gate": "tests + ruff",
+      "evidence": "hoardcore.py:3138-3445",
+      "decision": "defer",
+      "finding": "`_search_hybrid` is 308 lines mixing seven concerns",
+      "suggested fix": "Split into stage helpers"
+    },
+    {
+      "id": "CS5",
+      "class": "Complexity",
+      "author": "code-structure",
+      "gate": "tests + ruff",
+      "evidence": "hoardcore.py:7409-7707",
+      "decision": "defer",
+      "finding": "`_write_dossier` combines path resolution and eight emitters",
+      "suggested fix": "Extract path + section renderers"
+    },
+    {
+      "id": "CS6",
+      "class": "Complexity",
+      "author": "code-structure",
+      "gate": "tests + ruff",
+      "evidence": "hoardcore.py:10414,10581,10601,10292",
+      "decision": "defer",
+      "finding": "CLI dispatch split incoherently across `_main_impl` and `_action_fetch` (deferred by D11)",
+      "suggested fix": "Explicit dispatch dict + preludes"
+    },
+    {
+      "id": "CS7",
+      "class": "Complexity",
+      "author": "code-structure",
+      "gate": "tests + ruff",
+      "evidence": "hoardcore.py:1426-1654",
+      "decision": "defer",
+      "finding": "`_init_db` mixes PRAGMAs, migration, DDL, versioning",
+      "suggested fix": "Extract DDL/migration helpers"
+    },
+    {
+      "id": "CS8",
+      "class": "Duplication",
+      "author": "code-structure",
+      "gate": "tests + ruff",
+      "evidence": "hoardcore.py:1933,1982,2179",
+      "decision": "fix",
+      "finding": "Identical `chunk_vectors` executemany repeated 3x",
+      "suggested fix": "Add `_write_vector_rows` helper"
+    },
+    {
+      "id": "CS9",
+      "class": "Duplication",
+      "author": "code-structure",
+      "gate": "tests + ruff",
+      "evidence": "hoardcore.py:3203,3335",
+      "decision": "fix",
+      "finding": "Same `fetched_at` query duplicated in both hybrid paths",
+      "suggested fix": "Extract `_fetched_at_by_url`"
+    },
+    {
+      "id": "CS10",
+      "class": "Duplication",
+      "author": "code-structure",
+      "gate": "tests + ruff",
+      "evidence": "hoardcore.py:1445,1476",
+      "decision": "fix",
+      "finding": "Full `CREATE TABLE documents` DDL duplicated",
+      "suggested fix": "Single `_DOCUMENTS_DDL` constant"
+    },
+    {
+      "id": "CS11",
+      "class": "Duplication",
+      "author": "code-structure",
+      "gate": "tests + ruff",
+      "evidence": "hoardcore.py:10011-10203",
+      "decision": "fix",
+      "finding": "Exit-code expression duplicated in JSON/prose branches",
+      "suggested fix": "Centralize `_verdict_exit` / `_counts_exit`"
+    },
+    {
+      "id": "CS12",
+      "class": "Duplication",
+      "author": "code-structure",
+      "gate": "tests + ruff",
+      "evidence": "hoardcore.py:5454,5488",
+      "decision": "fix",
+      "finding": "Hardened lxml XMLParser setup duplicated",
+      "suggested fix": "Share `_parse_sitemap_xml`"
+    },
+    {
+      "id": "CS13",
+      "class": "Duplication",
+      "author": "code-structure",
+      "gate": "tests + ruff",
+      "evidence": "hoardcore.py:5746,5757",
+      "decision": "fix",
+      "finding": "Identical retry/log/sleep blocks in `_fetch_with_backoff`",
+      "suggested fix": "Collapse to one `except Exception`"
+    },
+    {
+      "id": "CS14",
+      "class": "Inconsistency",
+      "author": "code-structure",
+      "gate": "grep audit",
+      "evidence": "hoardcore.py:9296,9300,8843,8952,9173",
+      "decision": "fix",
+      "finding": "`_summarize_ingest_ledger` banner placement creates forward reference",
+      "suggested fix": "Move to orchestrator section"
+    },
+    {
+      "id": "CS15",
+      "class": "Hygiene",
+      "author": "code-structure",
+      "gate": "ruff + pyright",
+      "evidence": "hoardcore.py:28,55,9640,2801,4699,4700,3518,4693,5928",
+      "decision": "fix",
+      "finding": "Unused unpacks, missing return annotations, redundant `difflib` import (NOTE: `difflib` IS used at L9640)",
+      "suggested fix": "Prefix unused unpacks, add annotations; keep `import difflib`"
+    },
+    {
+      "id": "SK1",
+      "class": "Drift",
+      "author": "skill-contract",
+      "gate": "hoardcore.py --help; contract tests",
+      "evidence": "skill.md:3,31,101,137 vs hoardcore.py:6620-6624,6682-6693,7709-7728",
+      "decision": "fix",
+      "finding": "Depth presets presented as engine features; no preset parser",
+      "suggested fix": "Label as agent-side conventions using real flags"
+    },
+    {
+      "id": "SK2",
+      "class": "Inconsistency",
+      "author": "skill-contract",
+      "gate": "contract tests",
+      "evidence": "skill.md:3 vs 27,103-104",
+      "decision": "fix",
+      "finding": "Frontmatter says every investigation runs the loop; Standard Mode says mechanical ops bypass",
+      "suggested fix": "Qualify frontmatter"
+    },
+    {
+      "id": "SK3",
+      "class": "Structure",
+      "author": "skill-contract",
+      "gate": "--skill-section output-contract",
+      "evidence": "skill.md:93 vs hoardcore.py:9677-9710",
+      "decision": "fix",
+      "finding": "`# <title>` inside fence parsed as H1, truncating slice",
+      "suggested fix": "Replace with non-heading line"
+    },
+    {
+      "id": "SK4",
+      "class": "Structure",
+      "author": "skill-contract",
+      "gate": "contract tests; GFM",
+      "evidence": "skill.md:186-189",
+      "decision": "fix",
+      "finding": "`solve` table row broken across physical lines",
+      "suggested fix": "Single-line cells or prose below table"
+    },
+    {
+      "id": "SK5",
+      "class": "Duplication",
+      "author": "skill-contract",
+      "gate": "structural read",
+      "evidence": "skill.md:64,68-98,163,244",
+      "decision": "fix",
+      "finding": "Output contract stated 4x with divergent wording; stale `(new)`",
+      "suggested fix": "One normative section + pointers"
+    },
+    {
+      "id": "SK6",
+      "class": "Duplication",
+      "author": "skill-contract",
+      "gate": "grep tail/head",
+      "evidence": "skill.md:175,198,204,215",
+      "decision": "defer",
+      "finding": "\"Never pipe through tail/head\" repeated 4x",
+      "suggested fix": "State once and reference"
+    },
+    {
+      "id": "SK7",
+      "class": "Duplication",
+      "author": "skill-contract",
+      "gate": "grep [V]/exit 2",
+      "evidence": "skill.md:44,56,164,198,215,250,252",
+      "decision": "defer",
+      "finding": "Provenance/zero-[V]/not_in_source rules repeated",
+      "suggested fix": "Centralize + cross-reference"
+    },
+    {
+      "id": "SK8",
+      "class": "Structure",
+      "author": "skill-contract",
+      "gate": "paragraph word-count",
+      "evidence": "skill.md:23,175,261,198,215,24",
+      "decision": "fix",
+      "finding": "Six paragraphs >100 words, two >200 (adopted by D12/D29 as SHOULD)",
+      "suggested fix": "Split item 10 and L175 into bullets"
+    },
+    {
+      "id": "SK9",
+      "class": "Coverage",
+      "author": "skill-contract",
+      "gate": "contract tests",
+      "evidence": "skill.md:269 vs tests/test_skill_contract.py:141-411",
+      "decision": "fix",
+      "finding": "Claims every promise is executably re-asserted (~17 tested)",
+      "suggested fix": "Soften wording or add tests"
+    },
+    {
+      "id": "SK10",
+      "class": "Coverage",
+      "author": "skill-contract",
+      "gate": "contract tests",
+      "evidence": "tests/test_skill_contract.py:75-89",
+      "decision": "fix",
+      "finding": "Loose config-key check with ad-hoc exceptions",
+      "suggested fix": "Tighten config-key assertion"
+    },
+    {
+      "id": "SK11",
+      "class": "Coverage",
+      "author": "skill-contract",
+      "gate": "contract tests; --help",
+      "evidence": "tests/test_skill_contract.py:68 vs hoardcore.py:9746,9827",
+      "decision": "fix",
+      "finding": "Exclusion set hides real CLI flags `--parallel`, `--strict`",
+      "suggested fix": "Reduce to `--cov-fail-under`"
+    },
+    {
+      "id": "SK12",
+      "class": "Drift",
+      "author": "skill-contract",
+      "gate": "contract tests",
+      "evidence": "skill.md:217 vs hoardcore.py:8416-8426",
+      "decision": "fix",
+      "finding": "Links-heading rule described as \"exactly\" though regex accepts variants (D12)",
+      "suggested fix": "Describe actual acceptance set"
+    },
+    {
+      "id": "SK13",
+      "class": "Drift",
+      "author": "skill-contract",
+      "gate": "--help",
+      "evidence": "skill.md:175,196 vs hoardcore.py:9781-9785,10276-10290",
+      "decision": "fix",
+      "finding": "`--json` list omits `export` (D12/DC6)",
+      "suggested fix": "Note export's native JSONL"
+    },
+    {
+      "id": "SK14",
+      "class": "Structure",
+      "author": "skill-contract",
+      "gate": "structural heading read",
+      "evidence": "skill.md:68,150-151,170-171,255-256",
+      "decision": "fix",
+      "finding": "Output contract nested under DeepResearch; API detail amid workflow; Capabilities/When to Use overlap (D12)",
+      "suggested fix": "Promote/split/merge sections"
+    },
+    {
+      "id": "SK15",
+      "class": "Drift",
+      "author": "skill-contract",
+      "gate": "--help; contract tests",
+      "evidence": "skill.md:175 vs hoardcore.py:1339-1350,9590-9664",
+      "decision": "fix",
+      "finding": "`_` called \"Common\"; vault path hardcoded",
+      "suggested fix": "Say `_` only for legacy form; `<storage.root_dir>/NAME/`"
+    },
+    {
+      "id": "DC1",
+      "class": "Drift",
+      "author": "docs-coherence",
+      "gate": "version markers agree",
+      "evidence": "hoardcore.toml:1 vs pyproject:7, README:5, CHANGELOG:6",
+      "decision": "fix",
+      "finding": "Config header says v0.10.2",
+      "suggested fix": "Update header in place to v0.18.1; preserve local overrides (D25)"
+    },
+    {
+      "id": "DC2",
+      "class": "Inconsistency",
+      "author": "docs-coherence",
+      "gate": "config defaults",
+      "evidence": "hoardcore.toml:15,46-48 vs hoardcore.py:284,339",
+      "decision": "fix",
+      "finding": "\"Off by default\" contradicts `parallel = true`; local `solver.enabled = true` unmarked",
+      "suggested fix": "Fix stale comments in place and mark `solver.enabled=true` as a local override; do NOT regenerate from DEFAULT_CONFIG (D25)"
+    },
+    {
+      "id": "DC3",
+      "class": "Inconsistency",
+      "author": "docs-coherence",
+      "gate": "Makefile target input",
+      "evidence": "Makefile:5,28-30",
+      "decision": "fix",
+      "finding": "`make discover` runs a placeholder live query",
+      "suggested fix": "Add `QUERY ?=` + fail fast"
+    },
+    {
+      "id": "DC4",
+      "class": "StaleRef",
+      "author": "docs-coherence",
+      "gate": "Makefile header vs recipes",
+      "evidence": "Makefile:3-7,15-22,32-34,65-70",
+      "decision": "fix",
+      "finding": "Header misdescribes install/test/clean",
+      "suggested fix": "Rewrite header; clean `.ruff_cache`"
+    },
+    {
+      "id": "DC5",
+      "class": "Duplication",
+      "author": "docs-coherence",
+      "gate": "CI gates execute once",
+      "evidence": "ci.yml:4-6,10-34 vs release.yml:20-44",
+      "decision": "fix",
+      "finding": "Tag push runs identical test matrix twice",
+      "suggested fix": "Narrow ci.yml tag trigger; add bench to release"
+    },
+    {
+      "id": "DC6",
+      "class": "Inconsistency",
+      "author": "docs-coherence",
+      "gate": "--json stdout contract",
+      "evidence": "README:267 vs skill.md:175 vs hoardcore.py:9517,9778-9785",
+      "decision": "fix",
+      "finding": "Three-way mismatch on export/--json",
+      "suggested fix": "Limit single-JSON claim, align help"
+    },
+    {
+      "id": "DC7",
+      "class": "Inconsistency",
+      "author": "docs-coherence",
+      "gate": "invocation convention",
+      "evidence": "README:92,145,224 vs AGENTS.md:46,51 vs skill.md:175",
+      "decision": "fix",
+      "finding": "Canonical vs legacy form labelled inconsistently",
+      "suggested fix": "One convention per audience"
+    },
+    {
+      "id": "DC8",
+      "class": "Inconsistency",
+      "author": "docs-coherence",
+      "gate": "loop naming",
+      "evidence": "AGENTS.md:6, README:39,135,177, skill.md:29,31",
+      "decision": "fix",
+      "finding": "Loop name and one-pass vs multi-pass semantics drift",
+      "suggested fix": "Define loop once; `research` = one pass"
+    },
+    {
+      "id": "DC9",
+      "class": "Structure",
+      "author": "docs-coherence",
+      "gate": "README Contents/hierarchy",
+      "evidence": "README:9-23,119,135-153",
+      "decision": "fix",
+      "finding": "Loop spec nested under Output contract, absent from Contents",
+      "suggested fix": "Split `### Hardcore Research Loop`"
+    },
+    {
+      "id": "DC10",
+      "class": "Drift",
+      "author": "docs-coherence",
+      "gate": "README flags/config tables",
+      "evidence": "README:248-269,294-311 vs hoardcore.py:9488,9817,465-469",
+      "decision": "fix",
+      "finding": "Missing `--config`, `verify --recall`, `[verify]` section",
+      "suggested fix": "Add rows"
+    },
+    {
+      "id": "DC11",
+      "class": "Inconsistency",
+      "author": "docs-coherence",
+      "gate": "FlareSolverr image",
+      "evidence": "README:63,366 vs deploy/docker-compose.flaresolverr.yml:19",
+      "decision": "fix",
+      "finding": "Two different images recommended",
+      "suggested fix": "Standardize on compose file"
+    },
+    {
+      "id": "DC12",
+      "class": "StaleRef",
+      "author": "docs-coherence",
+      "gate": "tool diagnostics",
+      "evidence": "tools/check_flaresolverr.py:80-81 vs README:175",
+      "decision": "fix",
+      "finding": "\"only built-in discovery engine\" stale (DDG + Bing)",
+      "suggested fix": "Reword warning"
+    },
+    {
+      "id": "DC13",
+      "class": "Inconsistency",
+      "author": "docs-coherence",
+      "gate": "make check = CI parity",
+      "evidence": "Makefile:56-58, README:355, ci.yml:14-34",
+      "decision": "fix",
+      "finding": "Python matrix and extras differ",
+      "suggested fix": "Soften wording or align CI"
+    },
+    {
+      "id": "DC14",
+      "class": "Inconsistency",
+      "author": "docs-coherence",
+      "gate": "version gate description",
+      "evidence": "README:359 vs tools/check_version.py:53-57",
+      "decision": "defer",
+      "finding": "Tag equality only runs under GITHUB_REF on tags",
+      "suggested fix": "Clarify README"
+    },
+    {
+      "id": "DC15",
+      "class": "StaleRef",
+      "author": "docs-coherence",
+      "gate": "README examples",
+      "evidence": "README:100-101 vs test_skill_contract.py:127-134",
+      "decision": "defer",
+      "finding": "Hardcoded month-old artifact path",
+      "suggested fix": "Use schematic `artifacts/YYYY-MM-DD/`"
+    },
+    {
+      "id": "TH1",
+      "class": "Isolation",
+      "author": "tests-hygiene",
+      "gate": "pytest",
+      "evidence": "tests/test_last_mile.py:189, test_crawl_recall_robustness.py:43, test_security_hardening.py:21-25",
+      "decision": "fix",
+      "finding": "Unguarded global `validate_url_target` monkeypatch leaks",
+      "suggested fix": "conftest fixture"
+    },
+    {
+      "id": "TH2",
+      "class": "Isolation",
+      "author": "tests-hygiene",
+      "gate": "pytest",
+      "evidence": "tests/test_embeddings_cache.py:45-81",
+      "decision": "fix",
+      "finding": "`_engine()` mutates real `~/custom_models` and cache dir",
+      "suggested fix": "autouse HOME fixture"
+    },
+    {
+      "id": "TH3",
+      "class": "Duplication",
+      "author": "tests-hygiene",
+      "gate": "pytest",
+      "evidence": "tests/conftest.py:12-15 + 10 modules",
+      "decision": "fix",
+      "finding": "`ConfigManager` monkeypatch + `_scraper` helpers + temp-TOML templates repeated",
+      "suggested fix": "Centralize fixtures in conftest"
+    },
+    {
+      "id": "TH4",
+      "class": "Duplication",
+      "author": "tests-hygiene",
+      "gate": "pytest",
+      "evidence": "tests/test_solver_lifecycle.py:23-60, test_last_mile.py:129-202, test_fix_round.py:392-404",
+      "decision": "fix",
+      "finding": "Solver/aiohttp doubles reimplemented 3x",
+      "suggested fix": "Move canonical doubles to conftest"
+    },
+    {
+      "id": "TH5",
+      "class": "Duplication",
+      "author": "tests-hygiene",
+      "gate": "pytest",
+      "evidence": "36 sites across 10 modules",
+      "decision": "defer",
+      "finding": "Manual `HoardCore.__new__` wiring",
+      "suggested fix": "Add `make_core` factory incrementally"
+    },
+    {
+      "id": "TH6",
+      "class": "Hygiene",
+      "author": "tests-hygiene",
+      "gate": "pytest",
+      "evidence": "12 `tempfile.mkdtemp()` calls",
+      "decision": "fix",
+      "finding": "Temp vault dirs leak",
+      "suggested fix": "Use `tmp_path`"
+    },
+    {
+      "id": "TH7",
+      "class": "Structure",
+      "author": "tests-hygiene",
+      "gate": "pytest",
+      "evidence": "27 modules named by audit round",
+      "decision": "defer",
+      "finding": "Event-named test modules split by subsystem",
+      "suggested fix": "Group by subsystem + regression index"
+    },
+    {
+      "id": "TH8",
+      "class": "Hygiene",
+      "author": "tests-hygiene",
+      "gate": "pytest",
+      "evidence": "timing assertions, 4 s sleep, global random.seed",
+      "decision": "fix",
+      "finding": "Flaky/order-sensitive tests",
+      "suggested fix": "Deterministic budgets / local RNG"
+    },
+    {
+      "id": "TH9",
+      "class": "Hygiene",
+      "author": "tests-hygiene",
+      "gate": "pytest",
+      "evidence": "prose substring assertions",
+      "decision": "fix",
+      "finding": "Brittle literal-prose checks",
+      "suggested fix": "Replace with behavioral assertions EXCEPT D20's six pinned phrases and their `in SKILL` assertions (D28)"
+    },
+    {
+      "id": "TH10",
+      "class": "Isolation",
+      "author": "tests-hygiene",
+      "gate": "pytest",
+      "evidence": "real DNS in CLI test; ambient env/cwd",
+      "decision": "fix",
+      "finding": "Network/env dependence",
+      "suggested fix": "Stub DNS, pin cwd/env"
+    },
+    {
+      "id": "TH11",
+      "class": "Structure",
+      "author": "tests-hygiene",
+      "gate": "pytest",
+      "evidence": "stale roadmap/version anchors",
+      "decision": "defer",
+      "finding": "Historical context mixed with live contract",
+      "suggested fix": "Strip roadmap refs"
+    },
+    {
+      "id": "TH12",
+      "class": "Coverage",
+      "author": "tests-hygiene",
+      "gate": "pytest",
+      "evidence": "optional-dep skips",
+      "decision": "defer",
+      "finding": "Coverage varies by installed extras",
+      "suggested fix": "Centralized skip markers"
+    },
+    {
+      "id": "CC1",
+      "class": "Security",
+      "author": "code-correctness",
+      "gate": "save_binary=true stubbed refused fetch",
+      "evidence": "hoardcore.py:8618-8619,8635,8646,8704",
+      "decision": "fix",
+      "finding": "Refused responses persisted to binaries/ before refusal gate",
+      "suggested fix": "Move save_binary after status/truncated/junk checks"
+    },
+    {
+      "id": "CC2",
+      "class": "Bug",
+      "author": "code-correctness",
+      "gate": "in-memory NFKC full-width chunk",
+      "evidence": "hoardcore.py:7963-8014,695-698",
+      "decision": "fix",
+      "finding": "Verify candidate prefilter misses NFKC-equivalent stored text",
+      "suggested fix": "Add width-folded candidate probe"
+    },
+    {
+      "id": "CC3",
+      "class": "Bug",
+      "author": "code-correctness",
+      "gate": "`_normalize_argv` flag-first positional",
+      "evidence": "hoardcore.py:9658-9664,9600-9602",
+      "decision": "fix",
+      "finding": "Action-first positional value dropped when flags precede it",
+      "suggested fix": "Walk rest skipping recognized flag+value pairs"
+    },
+    {
+      "id": "CC4",
+      "class": "Robustness",
+      "author": "code-correctness",
+      "gate": "interleaved `_destroy_solver_session`",
+      "evidence": "hoardcore.py:4290-4304,4164-4174",
+      "decision": "fix",
+      "finding": "Shared preferred sid/url globals not concurrency-safe",
+      "suggested fix": "Pass preferred_url/owner explicitly"
+    },
+    {
+      "id": "CC5",
+      "class": "Robustness",
+      "author": "code-correctness",
+      "gate": "failed destroy of `_prev` with occupied pending slot",
+      "evidence": "hoardcore.py:4344-4350",
+      "decision": "fix",
+      "finding": "Pending destroy silently lost on cancelled create",
+      "suggested fix": "Store pending destroys as list/queue"
+    },
+    {
+      "id": "CC6",
+      "class": "Robustness",
+      "author": "code-correctness",
+      "gate": "owner HTTP 500 to session-scoped request",
+      "evidence": "hoardcore.py:4189-4195,4467-4483",
+      "decision": "fix",
+      "finding": "HTTP error status conflated with transport unreachability",
+      "suggested fix": "Return explicit error-status dict from `_solver_cmd`"
+    },
+    {
+      "id": "CC7",
+      "class": "Bug",
+      "author": "code-correctness",
+      "gate": "80 matches, limit=100, fts_fast_path=false, top_k=0",
+      "evidence": "hoardcore.py:3154,3175-3177",
+      "decision": "fix",
+      "finding": "FTS candidate pool capped at search_limit*3 (60)",
+      "suggested fix": "`fts_pool = max(limit, int(search_limit * 3))`"
+    },
+    {
+      "id": "CC8",
+      "class": "Security",
+      "author": "code-correctness",
+      "gate": "`--vault ..` / `.`",
+      "evidence": "hoardcore.py:1340-1351,10530-10531",
+      "decision": "fix",
+      "finding": "Empty sanitized name redirects to default vault",
+      "suggested fix": "Raise/refuse when not safe"
+    },
+    {
+      "id": "CC9",
+      "class": "Bug",
+      "author": "code-correctness",
+      "gate": "unhandled exception with `--json`",
+      "evidence": "hoardcore.py:9905-9910",
+      "decision": "fix",
+      "finding": "Unhandled exception emits prose-only stderr",
+      "suggested fix": "Emit one JSON error doc on stdout under `--json`"
+    },
+    {
+      "id": "CC10",
+      "class": "Bug",
+      "author": "code-correctness",
+      "gate": "`solve.entity_anchor_min=0`",
+      "evidence": "hoardcore.py:6858,6857,6859",
+      "decision": "fix",
+      "finding": "`or 1` coerces explicit 0 to 1",
+      "suggested fix": "Explicit `None` check (also `front_overlap_min`)"
+    },
+    {
+      "id": "CC11",
+      "class": "Bug",
+      "author": "code-correctness",
+      "gate": "backticks before `[E]`/`[V#1]` in lint strict",
+      "evidence": "hoardcore.py:8359,8368-8372,8398-8402",
+      "decision": "fix",
+      "finding": "Offset mismatch between stripped and raw text",
+      "suggested fix": "Mask backticked spans in raw coordinates"
+    },
+    {
+      "id": "CC12",
+      "class": "Robustness",
+      "author": "code-correctness",
+      "gate": "`migrate_page_size(8192)`",
+      "evidence": "hoardcore.py:2482,2438",
+      "decision": "fix",
+      "finding": "ConnectionPool keeps old page_size after migration",
+      "suggested fix": "Pass target, update `self.page_size`"
+    },
+    {
+      "id": "CC13",
+      "class": "Security",
+      "author": "code-correctness",
+      "gate": "solver endpoint 307/308 to external host",
+      "evidence": "hoardcore.py:4186-4188,4455-4461",
+      "decision": "fix",
+      "finding": "aiohttp default redirects may forward cookie-bearing payload (promoted by D26)",
+      "suggested fix": "`allow_redirects=False` or explicit allowlist"
+    }
+  ]
+}

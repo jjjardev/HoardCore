@@ -17,85 +17,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 import hoardcore as hc
-from tests.conftest import TempConfig
-
-
-class _FakeSolverResp:
-    status = 200
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *exc):
-        return False
-
-    async def json(self):
-        return self._data
-
-    def __init__(self, data):
-        self._data = data
-
-
-class _RecordingSolver:
-    """Stand-in for aiohttp.ClientSession that records solver commands."""
-
-    def __init__(self, handler):
-        self.handler = handler
-        self.commands: list[dict] = []
-
-    def __call__(self, *a, **k):
-        outer = self
-
-        class _S:
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *exc):
-                return False
-
-            def post(self, url, json=None, timeout=None):  # noqa: A002
-                outer.commands.append(dict(json or {}))
-                return _FakeSolverResp(outer.handler(json or {}))
-
-        return _S()
-
-
-class _FakeHttpSession:
-    """Minimal stand-in for the shared aiohttp session (closed flag)."""
-
-    def __init__(self):
-        self.closed = False
-        self.close_calls = 0
-
-    async def close(self):
-        self.closed = True
-        self.close_calls += 1
-
-
-def _ok_handler(payload):
-    cmd = payload.get("cmd")
-    if cmd == "sessions.create":
-        return {"status": "ok", "session": payload.get("session")}
-    return {"status": "ok", "solution": {
-        "status": 200, "url": payload.get("url", "https://e.test/p"),
-        "headers": {"Content-Type": "text/html"}, "response": "solved"}}
-
-
-def _solver_fetcher(tmp_path, overrides=None):
-    cfg = {"solver.enabled": True}
-    cfg.update(overrides or {})
-    f = hc.NetworkFetcher(TempConfig(str(tmp_path), cfg))
-    # Fake solver hosts (e.test) are unresolvable; fail-closed SSRF would
-    # refuse the fake final URL before lifecycle assertions run. The gate
-    # is pinned in tests/test_security_hardening.py.
-    f._ssrf_protected = False
-    return f
+from tests.conftest import FakeHttpSession as _FakeHttpSession
+from tests.conftest import RecordingSolver as _RecordingSolver
+from tests.conftest import RecordingSolverSession as _EndpointSolver
+from tests.conftest import make_solver_fetcher as _solver_fetcher
+from tests.conftest import ok_solver_handler as _ok
 
 
 def test_aclose_destroys_solver_session_first(tmp_path, monkeypatch):
     """aclose() is the single release point: the server-side browser session
     is destroyed before the HTTP session is closed."""
-    fake = _RecordingSolver(_ok_handler)
+    fake = _RecordingSolver()
     monkeypatch.setattr(hc.aiohttp, "ClientSession", fake)
     f = _solver_fetcher(tmp_path)
 
@@ -126,7 +58,7 @@ def test_aclose_destroys_solver_session_first(tmp_path, monkeypatch):
 
 
 def test_aclose_is_idempotent(tmp_path, monkeypatch):
-    fake = _RecordingSolver(_ok_handler)
+    fake = _RecordingSolver()
     monkeypatch.setattr(hc.aiohttp, "ClientSession", fake)
     f = _solver_fetcher(tmp_path)
     f._solver_session = "hc-test"
@@ -138,7 +70,7 @@ def test_aclose_is_idempotent(tmp_path, monkeypatch):
 def test_session_reused_within_run_destroyed_at_release(tmp_path, monkeypatch):
     """The reuse contract: one sessions.create per run no matter how many
     solves; the destroy happens only at release (aclose), never mid-run."""
-    fake = _RecordingSolver(_ok_handler)
+    fake = _RecordingSolver()
     monkeypatch.setattr(hc.aiohttp, "ClientSession", fake)
     f = _solver_fetcher(tmp_path)
     for _ in range(3):
@@ -154,7 +86,7 @@ def test_session_reused_within_run_destroyed_at_release(tmp_path, monkeypatch):
 def test_central_sweep_reaches_every_live_fetcher(tmp_path, monkeypatch):
     """main()'s finally delegates to _close_live_fetchers(): every registered
     fetcher's solver session is destroyed, whatever the exit path."""
-    fake = _RecordingSolver(_ok_handler)
+    fake = _RecordingSolver()
     monkeypatch.setattr(hc.aiohttp, "ClientSession", fake)
     f1 = _solver_fetcher(tmp_path)
     f2 = _solver_fetcher(tmp_path)
@@ -187,59 +119,6 @@ def test_sweep_tolerates_dead_fetchers_and_unreachable_solver(tmp_path):
 # ---------------------------------------------------------------------------
 # HC-LC audit fixes (owner routing, verified/retryable destroy, races)
 # ---------------------------------------------------------------------------
-
-class _EndpointResp:
-    def __init__(self, data, status=200):
-        self._data = data
-        self.status = status
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *exc):
-        return False
-
-    async def json(self):
-        return self._data
-
-
-class _EndpointSolver:
-    """Records (url, payload); handler may raise to simulate transport."""
-
-    def __init__(self, handler):
-        self.handler = handler
-        self.commands: list[tuple[str, dict]] = []
-
-    def __call__(self, *a, **k):
-        outer = self
-
-        class _S:
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *exc):
-                return False
-
-            def post(self, url, json=None, timeout=None):  # noqa: A002
-                outer.commands.append((url, dict(json or {})))
-                result = outer.handler(url, json or {})
-                status = 200
-                if isinstance(result, tuple):
-                    status, result = result
-                return _EndpointResp(result, status)
-
-        return _S()
-
-
-def _ok(url, payload):
-    if payload.get("cmd") == "sessions.create":
-        return {"status": "ok", "session": payload.get("session")}
-    if payload.get("cmd") == "sessions.destroy":
-        return {"status": "ok"}
-    return {"status": "ok", "solution": {
-        "status": 200, "url": payload.get("url", "https://e.test/p"),
-        "headers": {"Content-Type": "text/html"}, "response": "solved"}}
-
 
 def test_lc01_session_commands_route_to_owning_endpoint(tmp_path, monkeypatch):
     primary, secondary = "http://primary.test/v1", "http://second.test/v1"

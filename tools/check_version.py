@@ -6,9 +6,12 @@ Prevents the version-drift defect where pyproject.toml / __version__ were left
 at 0.14.0 while the release tag advanced to v0.14.2 — and the later drift where
 the version was bumped on every commit (0.17.2–0.17.9 never tagged) while the
 CHANGELOG top entry stayed at v0.17.1. Runs in CI and as part of `make check`:
-it always compares __version__ against the pyproject version, badge, and
-changelog top heading; when GITHUB_REF points at a `v*` tag (a release push),
-it also requires all of them to match the tag.
+it always requires a non-empty README version badge and compares __version__
+against the badge, the pyproject version, and the changelog top heading; when
+GITHUB_REF points at a `v*` tag (including prerelease/build-suffixed tags such
+as `v0.19.0-rc1`, as accepted by `.github/workflows/release.yml`), it also
+requires __version__ and the pyproject version to equal the full tag version,
+suffix included.
 
 Exit 0 on agreement, 1 on any mismatch.
 """
@@ -53,7 +56,7 @@ def changelog_top_version() -> str:
 def tag_version(ref: str | None) -> str | None:
     if not ref:
         return None
-    m = re.match(r"^refs/tags/v(\d+\.\d+\.\d+)$", ref)
+    m = re.match(r"^refs/tags/v(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)$", ref)
     return m.group(1) if m else None
 
 
@@ -67,11 +70,11 @@ def main() -> int:
         print(f"VERSION MISMATCH: __version__={mv!r} != pyproject version={pv!r}",
               file=sys.stderr)
         ok = False
-    if bv and bv != mv:
-        # The badge has drifted twice (0.14.3, 0.14.4); it is checked so the
+    if bv != mv:
+        # The badge has drifted twice (0.14.3, 0.14.4); it is required so the
         # README can never silently disagree with the shipped version again.
-        print(f"VERSION MISMATCH: README badge={bv!r} != __version__={mv!r}",
-              file=sys.stderr)
+        print(f"VERSION MISMATCH: README badge={bv or 'MISSING'!r} != "
+              f"__version__={mv!r}", file=sys.stderr)
         ok = False
     cv = changelog_top_version()
     if cv != mv:

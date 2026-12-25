@@ -13,19 +13,7 @@ import zipfile
 import pytest
 
 import hoardcore as hc
-from tests.conftest import TempConfig
-
-
-def _scraper(tmp_path, monkeypatch):
-    """HoardCore with an isolated root_dir and a dedicated local_inputs dir."""
-    inputs = tmp_path / "inputs"
-    inputs.mkdir()
-    cfg = TempConfig(str(tmp_path), overrides={
-        "storage.local_dir": str(inputs),
-        "storage.root_dir": str(tmp_path / "data"),
-    })
-    monkeypatch.setattr(hc, "ConfigManager", lambda: cfg)
-    return hc.HoardCore(), inputs
+from tests.conftest import make_local_core as _scraper
 
 
 def _write(inputs, name, data, mode="wb"):

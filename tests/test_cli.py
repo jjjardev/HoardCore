@@ -11,46 +11,50 @@ from pathlib import Path
 import pytest
 
 import hoardcore as hc  # noqa: E402
+from tests.conftest import write_isolated_toml
 
 REPO = Path(__file__).resolve().parent.parent
 MODULE = REPO / "hoardcore.py"
 
 
-def _run(*args, cwd=None):
+def _minimal_env(root, **extra):
+    """Deterministic minimal env for CLI subprocesses (no ambient config/DNS)."""
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": str(root),
+        "PYTHONPATH": str(REPO),
+        "PYTHONUTF8": "1",
+    }
+    if "SYSTEMROOT" in os.environ:
+        env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
+    env.update(extra)
+    return env
+
+
+def _run(*args, cwd=None, env=None):
+    root = cwd or str(REPO)
     return subprocess.run(
         [sys.executable, str(MODULE), *args],
         capture_output=True, text=True, timeout=120,
-        cwd=cwd or str(REPO),
+        cwd=root, env=env if env is not None else _minimal_env(root),
     )
 
 
-def _isolated_toml(tmp_path, extra: str = ""):
-    """Write a sparse, temp-rooted hoardcore.toml so a CLI subprocess builds
-    its engine against an isolated vault instead of the repo's (dense-mode,
-    network-capable) config."""
-    (tmp_path / "hoardcore.toml").write_text(
-        f"[storage]\nroot_dir = '{tmp_path / 'data'}'\n\n"
-        "[embeddings]\nenabled = true\nmode = 'sparse'\ndim = 64\n"
-        "hybrid_search = true\n\n"
-        "[network]\ndefault_strategy = 'fast'\nenable_preflight = false\n\n"
-        f"{extra}",
-        encoding="utf-8",
-    )
-    return str(tmp_path)
+_isolated_toml = write_isolated_toml
 
 
-def test_cli_help_exits_zero():
+def test_cli_help_exits_zero(tmp_path):
     """`--help` must print usage and exit 0 (argparse)."""
-    res = _run("--help")
+    res = _run("--help", cwd=tmp_path)
     assert res.returncode == 0
     assert "--action" in res.stdout
     assert "--vault" in res.stdout
 
 
-def test_cli_rejects_unknown_flag():
+def test_cli_rejects_unknown_flag(tmp_path):
     """A typo like `--recal` must be rejected loudly instead of silently
     ignored, so a mis-typed recall count can't quietly change behavior."""
-    res = _run("_", "--recal", "5")
+    res = _run("_", "--recal", "5", cwd=tmp_path)
     assert res.returncode != 0
     assert "usage" in (res.stderr + res.stdout).lower()
 
@@ -76,18 +80,11 @@ def test_cli_check_creates_vault_and_passes(tmp_path, monkeypatch):
     """End-to-end: `--action check` must open a fresh vault (in a temp root)
     and verify it cleanly. Uses an isolated config root via env-free override
     by pointing the storage at a temp dir through a one-shot TOML in cwd."""
-    (tmp_path / "hoardcore.toml").write_text(
-        f"[storage]\nroot_dir = '{tmp_path / 'data'}'\n\n"
-        "[embeddings]\nenabled = true\nmode = 'sparse'\ndim = 64\n"
-        "hybrid_search = true\n",
-        encoding="utf-8",
-    )
-    env = dict(os.environ)
-    env["HC_POOL_SIZE"] = "2"
+    cwd = _isolated_toml(tmp_path)
     res = subprocess.run(
         [sys.executable, str(MODULE), "_", "--action", "check"],
         capture_output=True, text=True, timeout=120,
-        cwd=str(tmp_path), env=env,
+        cwd=cwd, env=_minimal_env(cwd, HC_POOL_SIZE="2"),
     )
     assert res.returncode == 0, res.stderr
     assert (tmp_path / "data" / "vault.db").exists()
@@ -95,15 +92,11 @@ def test_cli_check_creates_vault_and_passes(tmp_path, monkeypatch):
 
 def test_cli_stats_action_reports_vault_counts(tmp_path):
     """`--action stats` on a fresh vault exits 0 and prints a source count."""
-    (tmp_path / "hoardcore.toml").write_text(
-        f"[storage]\nroot_dir = '{tmp_path / 'data'}'\n\n"
-        "[embeddings]\nenabled = true\nmode = 'sparse'\ndim = 64\n",
-        encoding="utf-8",
-    )
+    cwd = _isolated_toml(tmp_path)
     res = subprocess.run(
         [sys.executable, str(MODULE), "_", "--action", "stats"],
         capture_output=True, text=True, timeout=120,
-        cwd=str(tmp_path),
+        cwd=cwd, env=_minimal_env(cwd),
     )
     assert res.returncode == 0, res.stderr
     assert "Sources:" in res.stdout
@@ -195,10 +188,9 @@ def test_cli_unexpected_exception_exits_2_no_traceback(tmp_path, monkeypatch):
     import asyncio
 
     import hoardcore as hc
-    from tests.conftest import TempConfig
+    from tests.conftest import use_temp_config
 
-    cfg = TempConfig(str(tmp_path))
-    monkeypatch.setattr(hc, "ConfigManager", lambda: cfg)
+    use_temp_config(tmp_path, monkeypatch)
 
     class _Boom:
         def __init__(self, *a, **k):
@@ -470,15 +462,15 @@ def test_ingest_retry_sweep_recovers_transient_failures(tmp_path, monkeypatch):
 
 # --- Friendly action-first CLI (no '_' placeholder) -------------------------
 
-def test_cli_no_args_prints_quickstart():
-    res = _run()
+def test_cli_no_args_prints_quickstart(tmp_path):
+    res = _run(cwd=tmp_path)
     assert res.returncode == 0
     assert "quick start" in res.stdout.lower() or "start here" in res.stdout.lower()
     assert "hoardcore stats" in res.stdout
 
 
-def test_cli_unknown_command_suggests_close_action():
-    res = _run("serach")
+def test_cli_unknown_command_suggests_close_action(tmp_path):
+    res = _run("serach", cwd=tmp_path)
     assert res.returncode == 2
     assert "did you mean 'search'" in (res.stdout + res.stderr)
 

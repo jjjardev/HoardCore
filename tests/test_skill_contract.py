@@ -19,11 +19,12 @@ manual a lie. When you change behaviour, change this file in the same commit.
 
 import asyncio
 import re
-import tempfile
+from datetime import datetime
 from pathlib import Path
 
 import hoardcore as hc
-from tests.conftest import TempConfig
+from tests.conftest import TempConfig, use_temp_config, write_isolated_toml
+from tests.test_cli import _minimal_env, _run
 
 ROOT = Path(__file__).resolve().parent.parent
 SKILL = (ROOT / "skill.md").read_text(encoding="utf-8")
@@ -60,12 +61,24 @@ def test_every_action_the_cli_offers_is_documented():
             f"action '{choice}' exists in the CLI but is not in skill.md's table"
 
 
+def test_every_action_and_output_contract_has_a_dedicated_skill_section():
+    """D19/D34: every CLI action and the output contract must have a dedicated
+    heading whose slug resolves under `_slice_skill_text`, and an unknown name
+    must come back as `(None, name)`."""
+    for name in list(hc._ACTIONS) + ["output-contract"]:
+        sliced, unknown = hc._slice_skill_text(SKILL, [name])
+        assert unknown is None and sliced, \
+            f"skill.md has no section resolving to {name!r}"
+    assert hc._slice_skill_text(SKILL, ["not-a-real-section"]) == (
+        None, "not-a-real-section")
+
+
 def test_every_flag_the_manual_mentions_exists():
     """`--flag` in the manual must be a real CLI option."""
     flags = _parser_flags()
     mentioned = set(re.findall(r"`(--[a-z][a-z-]*)", SKILL))
     # Options that belong to the test/lint toolchain, not the hoardcore CLI.
-    toolchain = {"--cov-fail-under", "--no-parallel", "--parallel", "--strict"}
+    toolchain = {"--cov-fail-under"}
     for flag in sorted(mentioned):
         if flag in toolchain:
             continue
@@ -78,13 +91,14 @@ def test_every_config_key_the_manual_names_is_read_by_the_code():
     defaults = hc.ConfigManager._defaults(None)
     text = (ROOT / "hoardcore.py").read_text(encoding="utf-8")
     candidates = set(re.findall(r"`([a-z_]+\.[a-z_0-9]+)`", SKILL))
-    not_config = {"hoardcore.toml", "pyproject.toml", "re.match"}
+    not_config = {"hoardcore.toml", "pyproject.toml", "re.match",
+                  "sessions.create", "sessions.destroy", "skill.md"}
     for path in sorted(candidates - not_config):
         section, key = path.split(".", 1)
         in_defaults = key in defaults.get(section, {})
         # Opt-in keys are read with a fallback default rather than shipped in
         # _defaults(), so accept either, but never neither.
-        read = f"{section}.{key}" in text or f"'{key}'" in text or f'"{key}"' in text
+        read = re.search(rf"config\.get\(['\"]{re.escape(path)}['\"]", text) is not None
         assert in_defaults or read, \
             f"skill.md documents config key '{path}', which the code never reads"
 
@@ -138,12 +152,12 @@ def test_cli_examples_do_not_teach_the_outside_artifacts_footgun():
 # Behavioural promises, re-asserted executably
 # ---------------------------------------------------------------------------
 
-def test_chrome_demotion_default_is_three_and_is_non_destructive():
+def test_chrome_demotion_default_is_three_and_is_non_destructive(tmp_path, monkeypatch):
     """Manual #9: chrome is demoted at >= retrieval.chrome_min_urls (default 3)
     and is NEVER deleted, so it stays verifiable for [V]."""
     assert hc.ConfigManager._defaults(None)["retrieval"]["chrome_min_urls"] == 3
     nav = "RESEARCH Space Technology Artificial Intelligence PhilSensors EMERGING TECH"
-    v = hc.VaultManager(TempConfig(tempfile.mkdtemp()))
+    v = hc.VaultManager(TempConfig(str(tmp_path)))
     for i in range(3):
         v.index_document(f"https://e.test/p{i}", [hc.Chunk(
             text=nav, metadata={"header_path": "Menu",
@@ -152,14 +166,15 @@ def test_chrome_demotion_default_is_three_and_is_non_destructive():
     assert hits and hits[0].metadata.get("chrome") is True
     # Still stored, therefore still verifiable.
     assert nav in "".join(c.text for c in v.get_chunks_for_url("https://e.test/p0"))
-    assert hc.HoardCore().vault is not None  # artifacts dir readable
+    use_temp_config(tmp_path, monkeypatch)
+    assert hc.HoardCore().vault is not None  # artifacts dir readable in isolated root
 
 
-def test_parallel_ingest_is_gated_at_eight_chunks():
+def test_parallel_ingest_is_gated_at_eight_chunks(tmp_path):
     """Manual #6: the threaded pipeline engages only for batches of 8+ chunks;
     smaller batches are a silent sequential no-op."""
     for size, expect_parallel in ((7, False), (8, True)):
-        v = hc.VaultManager(TempConfig(tempfile.mkdtemp(),
+        v = hc.VaultManager(TempConfig(str(tmp_path / f"size-{size}"),
                                         overrides={"indexer.parallel": True}))
         calls = {"n": 0}
         original = v.index_document
@@ -180,10 +195,10 @@ def test_parallel_ingest_is_gated_at_eight_chunks():
             f"got parallel={used_parallel}")
 
 
-def test_quote_folding_works_in_both_directions():
+def test_quote_folding_works_in_both_directions(tmp_path):
     """Manual #1 promises typography blindness for smart quotes. Both directions
     must hold (v0.16.5 fixed the one-way case)."""
-    v = hc.VaultManager(TempConfig(tempfile.mkdtemp()))
+    v = hc.VaultManager(TempConfig(str(tmp_path)))
     for stored_q, claim_q in (("“", '"'), ('"', "“")):
         stored = f"The center operates an {stored_q}advanced{stored_q} unit today."
         v.index_document(f"https://e.test/{ord(stored_q)}", [hc.Chunk(
@@ -198,10 +213,10 @@ def test_quote_folding_works_in_both_directions():
             f"folding failed for stored={stored_q} claim={claim_q}"
 
 
-def test_hard_wrapped_word_is_not_silently_rejoined():
+def test_hard_wrapped_word_is_not_silently_rejoined(tmp_path):
     """Manual #1: whitespace folds, but a hyphenator-split word stays split in
     storage, so an unwrapped claim is denied rather than quietly accepted."""
-    v = hc.VaultManager(TempConfig(tempfile.mkdtemp()))
+    v = hc.VaultManager(TempConfig(str(tmp_path)))
     v.index_document("https://e.test/h", [hc.Chunk(
         text="The team recorded a 10 percent-\nage improvement.",
         metadata={"header_path": "A", "source": "https://e.test/h"})], {})
@@ -232,10 +247,10 @@ def test_audit_links_heading_rule_as_documented():
     assert not hc.HoardCore._is_links_heading("## 4. Techniques that raise citation quality")
 
 
-def test_tag_is_audited_as_a_claim_wherever_it_appears():
+def test_tag_is_audited_as_a_claim_wherever_it_appears(tmp_path):
     """Manual (audit section): `[V#N]` is not a cross-reference; a summary that
     uses tags as references is audited as an unquoted claim."""
-    v = hc.VaultManager(TempConfig(tempfile.mkdtemp()))
+    v = hc.VaultManager(TempConfig(str(tmp_path / "vault")))
     text = "The PEDRO Center installed the first satellite tracking antenna."
     v.index_document("https://e.test/p", [hc.Chunk(
         text=text, metadata={"header_path": "A", "source": "https://e.test/p"})], {})
@@ -243,16 +258,15 @@ def test_tag_is_audited_as_a_claim_wherever_it_appears():
     inst.config = TempConfig(v.root_dir)
     inst.vault = v
     inst.vaults = [v]
-    with tempfile.TemporaryDirectory() as td:
-        path = Path(td) / "a.md"
-        path.write_text(
-            "# T\n\n"
-            'Summary of the finding [V#1].\n\n'
-            "## Source Links / Citations\n\n"
-            "[#1] https://e.test/p\n",
-            encoding="utf-8",
-        )
-        report = inst.audit_artifact(str(path))
+    path = tmp_path / "a.md"
+    path.write_text(
+        "# T\n\n"
+        'Summary of the finding [V#1].\n\n'
+        "## Source Links / Citations\n\n"
+        "[#1] https://e.test/p\n",
+        encoding="utf-8",
+    )
+    report = inst.audit_artifact(str(path))
     assert report["counts"]["unverified"] == 1, \
         "a bare [V#1] with no verbatim quote must be audited UNVERIFIED"
 
@@ -272,19 +286,39 @@ def test_verify_exit_codes_are_wireable(tmp_path):
     assert inst.verify_claim("Quantum tunnelling in superconductors is well understood.") != "verified"
 
 
-def test_outside_artifacts_out_path_is_warned_about():
+def test_outside_artifacts_out_path_is_warned_about(tmp_path, monkeypatch):
     """Manual (Artifacts): a --out path outside artifacts/ is not day-foldered
-    and a later run re-homes it, so the CLI warns."""
-    text = (ROOT / "hoardcore.py").read_text(encoding="utf-8")
-    assert "Artifact written OUTSIDE" in text, \
-        "the manual promises a warning for --out outside artifacts/"
-    assert "not day-foldered" in text
+    and a later run reorganizes flat artifact files into day folders."""
+    cwd = write_isolated_toml(tmp_path)
+    cfg = hc.ConfigManager(str(tmp_path / "hoardcore.toml"))
+    v = hc.VaultManager(cfg)
+    v.index_document("https://e.test/outside", [hc.Chunk(
+        text="probe solar telemetry unique anchor",
+        metadata={"header_path": "R", "confidence": "high",
+                  "and_hit": True, "source_url": "https://e.test/outside"})], {})
+    outside = tmp_path / "outside.md"
+    res = _run("research", "--discover", "0", "--query", "probe solar telemetry",
+               "--out", str(outside), cwd=cwd, env=_minimal_env(cwd))
+    assert res.returncode == 0, res.stderr
+    assert outside.is_file()
+    assert str(outside) in res.stderr, "CLI must warn naming the outside --out path"
+    # Flat files under artifacts/ are re-homed by the next write action's
+    # organize_artifacts_by_day — the footgun an outside --out path avoids.
+    use_temp_config(tmp_path, monkeypatch,
+                    {"storage.artifacts_dir": str(tmp_path / "artifacts")})
+    flat = tmp_path / "artifacts" / "flat.md"
+    flat.parent.mkdir(exist_ok=True)
+    flat.write_text("# flat\n", encoding="utf-8")
+    moved = hc.organize_artifacts_by_day()
+    day = datetime.now().strftime("%Y-%m-%d")
+    assert not flat.exists()
+    assert str(tmp_path / "artifacts" / day / "flat.md") in moved
 
 
-def test_solver_urls_appends_and_never_replaces():
+def test_solver_urls_appends_and_never_replaces(tmp_path):
     """Manual #10: solver.urls *appends* to solver.url, which is always tried
     first (v0.16.5 fixed the replacing case)."""
-    cfg = TempConfig(tempfile.mkdtemp(), overrides={
+    cfg = TempConfig(str(tmp_path), overrides={
         "solver.url": "http://primary:8191/v1",
         "solver.urls": "http://second:8191/v1, http://third:8191/v1",
     })
@@ -325,7 +359,7 @@ def test_sitemap_index_recursion_default_is_three():
 
 def test_local_ingest_skips_unchanged_content(tmp_path):
     """Manual (local): freshness is content-based, so a re-run skips."""
-    root = Path(tempfile.mkdtemp()) / "local_inputs"
+    root = tmp_path / "local_inputs"
     (root / "docs").mkdir(parents=True)
     (root / "docs" / "note.md").write_text(
         "# Note\n\nThe institute mandates ICT research and development.\n",
@@ -349,10 +383,10 @@ def test_local_ingest_skips_unchanged_content(tmp_path):
     assert third, "--force must re-index"
 
 
-def test_local_url_scheme_is_citable():
+def test_local_url_scheme_is_citable(tmp_path):
     """Manual (local): cite the synthetic local:// URL, not the path."""
     inst = hc.HoardCore.__new__(hc.HoardCore)
-    inst.config = TempConfig(tempfile.mkdtemp())
+    inst.config = TempConfig(str(tmp_path))
     assert inst._local_url("papers/x.pdf") == "local://local/papers/x.pdf"
 
 
@@ -369,9 +403,9 @@ def test_filter_low_and_fts_fast_path_defaults_hold():
     assert emb["fts_fast_path"] is True
 
 
-def test_verify_note_in_manual_matches_behaviour():
+def test_verify_note_in_manual_matches_behaviour(tmp_path):
     """Guard the manual's own claim that dashes/quotes fold and % != percent."""
-    v = hc.VaultManager(TempConfig(tempfile.mkdtemp()))
+    v = hc.VaultManager(TempConfig(str(tmp_path)))
     v.index_document("https://e.test/d", [hc.Chunk(
         text="Values rose 5% — see the annex today.",
         metadata={"header_path": "A", "source": "https://e.test/d"})], {})
@@ -383,11 +417,11 @@ def test_verify_note_in_manual_matches_behaviour():
     assert inst.verify_claim("Values rose 5 percent - see the annex today.") != "verified"
 
 
-def test_source_scoped_audit_is_documented_and_enforced():
+def test_source_scoped_audit_is_documented_and_enforced(tmp_path):
     """The manual promises a fourth audit link; code must enforce it."""
     assert "IN SOURCE" in SKILL and "not_in_source" in SKILL
     claim = "The satellite tracking antenna was installed last summer."
-    v = hc.VaultManager(TempConfig(tempfile.mkdtemp()))
+    v = hc.VaultManager(TempConfig(str(tmp_path / "vault")))
     v.index_document("https://good.test/p", [hc.Chunk(
         text=claim, metadata={"header_path": "A",
                               "source": "https://good.test/p"})], {})
@@ -398,14 +432,13 @@ def test_source_scoped_audit_is_documented_and_enforced():
     inst.config = TempConfig(v.root_dir)
     inst.vault = v
     inst.vaults = [v]
-    with tempfile.TemporaryDirectory() as td:
-        path = Path(td) / "wrong_source.md"
-        path.write_text(
-            f'X says "{claim}" [V#1]\n\n'
-            "## Source Links / Citations\n\n"
-            "[#1] https://wrong.test/p\n",
-            encoding="utf-8",
-        )
-        report = inst.audit_artifact(str(path))
+    path = tmp_path / "wrong_source.md"
+    path.write_text(
+        f'X says "{claim}" [V#1]\n\n'
+        "## Source Links / Citations\n\n"
+        "[#1] https://wrong.test/p\n",
+        encoding="utf-8",
+    )
+    report = inst.audit_artifact(str(path))
     assert report["claims"][0]["source_verified"] is False
     assert report["not_in_source"]

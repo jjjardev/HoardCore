@@ -11,7 +11,7 @@ import time
 import pytest
 
 import hoardcore as hc
-from tests.conftest import TempConfig
+from tests.conftest import TempConfig, make_core, use_temp_config
 
 
 def test_parallel_ingest_vectors_align_after_near_dedup(tmp_path):
@@ -106,9 +106,7 @@ def test_ingest_many_serves_cached_chunks(tmp_path, monkeypatch):
     """B4: _ingest_many silently returned zero chunks for an already-vaulted
     URL while scrape/crawl served the stored chunks. Cache hits must mirror
     _scrape_single."""
-    cfg = TempConfig(str(tmp_path))
-    monkeypatch.setattr(hc, "ConfigManager", lambda: cfg)
-    scraper = hc.HoardCore()
+    scraper = make_core(tmp_path, monkeypatch)
     scraper.vault.index_document(
         "https://c.test/1",
         [hc.Chunk(text="vaulted content", metadata={"source": "https://c.test/1"})],
@@ -251,11 +249,10 @@ def test_parallel_ingest_large_batch_slow_embed_does_not_deadlock(tmp_path):
 
 def _run_filter_low_case(tmp_path, monkeypatch, filter_low):
     root = tmp_path / f"fl-{filter_low}"
-    cfg = TempConfig(str(root), {
+    use_temp_config(tmp_path, monkeypatch, {
         "research.filter_low": filter_low,
         "storage.artifacts_dir": str(root / "artifacts"),
-    })
-    monkeypatch.setattr(hc, "ConfigManager", lambda c=cfg: c)
+    }, root=root)
     scraper = hc.HoardCore(["flt"])
 
     hi = hc.Chunk(text="anchor solid fact", metadata={
@@ -287,9 +284,8 @@ def test_research_filter_low_config_is_honored(tmp_path, monkeypatch):
 def test_binary_parser_disabled_by_config(tmp_path, monkeypatch):
     """parsers.enable_pdf=false must refuse PDF ingestion instead of parsing
     it anyway (the toggles existed but were never read before v0.15.1)."""
-    cfg = TempConfig(str(tmp_path), {"parsers.enable_pdf": False,
-                                     "crawler.parallel_workers": 2})
-    monkeypatch.setattr(hc, "ConfigManager", lambda: cfg)
+    use_temp_config(tmp_path, monkeypatch, {"parsers.enable_pdf": False,
+                                            "crawler.parallel_workers": 2})
     scraper = hc.HoardCore()
 
     class FakeFetcher:

@@ -82,8 +82,8 @@ def main() -> None:
     ap.add_argument("--page-sizes", type=int, nargs="+", default=[4096, 16384])
     ap.add_argument("--csv", type=str, default="", help="append results to this CSV")
     ap.add_argument("--max-ms", type=float, default=0.0,
-                    help="exit 1 if any float32/16KB ms-per-query exceeds this "
-                         "(0 disables; a CI regression gate)")
+                    help="exit 1 if the worst ms-per-query across all format/page "
+                         "rows exceeds this (0 disables; a CI regression gate)")
     args = ap.parse_args()
 
     print(f"# HoardCore vector benchmark — {args.vectors} vectors, dim={args.dim}, "
@@ -102,17 +102,17 @@ def main() -> None:
 
     rows: list[tuple[str, int, float, float, int, float]] = []
 
-    for fmt, vecs, queries in (
-        ("float32", float32, q_f32),
-        ("int8", int8, q_int8),
-    ):
-        for page_size in args.page_sizes:
-            tmp = os.path.join(tempfile.mkdtemp(), f"bench_{fmt}_{page_size}.db")
-            build_db(tmp, vecs, page_size)
-            ms = bench_db(tmp, args.dim, queries)
-            size_mb = os.path.getsize(tmp) / 1e6
-            rows.append((fmt, page_size, ms, 1000.0 / ms, len(vecs), size_mb))
-            os.remove(tmp)
+    with tempfile.TemporaryDirectory(prefix="hoardcore-bench-") as tmpdir:
+        for fmt, vecs, queries in (
+            ("float32", float32, q_f32),
+            ("int8", int8, q_int8),
+        ):
+            for page_size in args.page_sizes:
+                tmp = os.path.join(tmpdir, f"bench_{fmt}_{page_size}.db")
+                build_db(tmp, vecs, page_size)
+                ms = bench_db(tmp, args.dim, queries)
+                size_mb = os.path.getsize(tmp) / 1e6
+                rows.append((fmt, page_size, ms, 1000.0 / ms, len(vecs), size_mb))
 
     print(f"{'format':<9}{'page':<7}{'ms/query':<11}{'queries/s':<11}{'vectors':<9}{'db (MB)':<9}")
     print("-" * 56)

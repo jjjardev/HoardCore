@@ -7,22 +7,16 @@ Findings carry their swarm ids so a failure names the contract item.
 import asyncio
 import io
 import json
+import select
 import socket
 import subprocess
 import sys
 import threading
-import time
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import hoardcore as hc
 from tests.conftest import TempConfig
-
-# Captured at import (collection) time: other suite files replace
-# NetworkFetcher.validate_url_target with bare class attributes during
-# their tests, so a later lookup may find a test double instead of the
-# real gate. These tests must exercise the real one.
-_REAL_VALIDATE = hc.NetworkFetcher.validate_url_target
 
 
 def _public_dns(host, port, proto=0, *a, **k):
@@ -36,8 +30,6 @@ def _dead_dns(host, port, proto=0, *a, **k):
 # --- NET-01: trailing-dot blocklist bypass + fail-open unresolvable --------
 
 def test_net01_trailing_dot_hosts_blocked_even_when_public(monkeypatch):
-    monkeypatch.setattr(hc.NetworkFetcher, "validate_url_target",
-                        staticmethod(_REAL_VALIDATE))
     monkeypatch.setattr(hc.socket, "getaddrinfo", _public_dns)
     assert not hc.NetworkFetcher.validate_url_target("https://metadata.google./")
     assert not hc.NetworkFetcher.validate_url_target("https://metadata.google/")
@@ -47,16 +39,12 @@ def test_net01_trailing_dot_hosts_blocked_even_when_public(monkeypatch):
 
 
 def test_net01_unresolvable_host_refused_fail_closed(monkeypatch):
-    monkeypatch.setattr(hc.NetworkFetcher, "validate_url_target",
-                        staticmethod(_REAL_VALIDATE))
     monkeypatch.setattr(hc.socket, "getaddrinfo", _dead_dns)
     assert not hc.NetworkFetcher.validate_url_target("https://nonexistent.invalid/")
     assert not hc.NetworkFetcher.validate_url_target("http://metadata.google./")
 
 
 def test_net01_public_host_still_allowed(monkeypatch):
-    monkeypatch.setattr(hc.NetworkFetcher, "validate_url_target",
-                        staticmethod(_REAL_VALIDATE))
     monkeypatch.setattr(hc.socket, "getaddrinfo", _public_dns)
     assert hc.NetworkFetcher.validate_url_target("https://example.com/page")
 
@@ -65,8 +53,6 @@ def test_net01_classification_uses_single_dns_lookup(tmp_path, monkeypatch):
     """AF-07: classification must come from the SAME lookup that refused —
     a flapping resolver must not flip SSRF_BLOCKED <-> FETCH_FAILED."""
     import pytest
-    monkeypatch.setattr(hc.NetworkFetcher, "validate_url_target",
-                        staticmethod(_REAL_VALIDATE))
     f = hc.NetworkFetcher(TempConfig(str(tmp_path)))
     calls = {"n": 0}
 
@@ -100,8 +86,6 @@ def test_net01_classification_uses_single_dns_lookup(tmp_path, monkeypatch):
 def test_net01_preflight_classification(tmp_path, monkeypatch):
     """RG-17: preflight maps dead DNS to PREFLIGHT_ERROR, blocked to SSRF."""
     import pytest
-    monkeypatch.setattr(hc.NetworkFetcher, "validate_url_target",
-                        staticmethod(_REAL_VALIDATE))
     cfg = TempConfig(str(tmp_path), {
         "auth.cookie_string": "sid=x", "network.enable_preflight": True})
     f = hc.NetworkFetcher(cfg)
@@ -117,8 +101,6 @@ def test_net01_entry_classification_unresolvable_is_fetch_failure(tmp_path, monk
     """Refused != SSRF_BLOCKED for dead DNS: the batch ledger/exit-1
     contract depends on unresolvable surfacing as FETCH_FAILED."""
     import pytest
-    monkeypatch.setattr(hc.NetworkFetcher, "validate_url_target",
-                        staticmethod(_REAL_VALIDATE))
     monkeypatch.setattr(hc.socket, "getaddrinfo", _dead_dns)
     f = hc.NetworkFetcher(TempConfig(str(tmp_path)))
     with pytest.raises(RuntimeError, match="FETCH_FAILED"):
@@ -350,16 +332,22 @@ def test_net08_plugin_fetcher_timeout_and_cap(tmp_path):
     cfg = TempConfig(str(tmp_path), {"network.max_body_bytes": 1000,
                                      "general.timeout_seconds": 2})
     f = hc.NetworkFetcher(cfg)
-    f._timeout = 0.2
+    f._timeout = 0.05
+    started = asyncio.Event()
+    cancelled = {"n": 0}
 
     async def slow(url):
-        await asyncio.sleep(5)
+        started.set()
+        try:
+            await asyncio.Event().wait()  # hang until wait_for cancels us
+        except asyncio.CancelledError:
+            cancelled["n"] += 1
+            raise
         return ("late", None, "text/html", 200)
 
     f.plugin_fetchers = {"slow": slow}
-    t0 = time.monotonic()
     out = asyncio.run(f._try_plugin_fetchers("https://x.test/"))
-    assert out[0] is None and time.monotonic() - t0 < 2
+    assert out[0] is None and started.is_set() and cancelled["n"] == 1
 
     async def fat(url):
         return ("z" * 5000, None, "text/html", 200)
@@ -373,21 +361,27 @@ def test_net08_plugin_provider_timeout_and_result_cap(tmp_path):
     cfg = TempConfig(str(tmp_path), {"discovery.max_retries": 0})
 
     class FakeFetcher:
-        _timeout = 0.2
+        _timeout = 0.05
 
         async def fetch(self, url, strategy):
             return (None, None, "")
 
     p = hc.WebSearchProvider(cfg, FakeFetcher())
+    started = asyncio.Event()
+    cancelled = {"n": 0}
 
     async def slow(q, n):
-        await asyncio.sleep(5)
+        started.set()
+        try:
+            await asyncio.Event().wait()  # hang until wait_for cancels us
+        except asyncio.CancelledError:
+            cancelled["n"] += 1
+            raise
         return []
 
     p.plugin_providers = {"slow": slow}
-    t0 = time.monotonic()
     assert asyncio.run(p.search("q", max_results=5)) == []
-    assert time.monotonic() - t0 < 2
+    assert started.is_set() and cancelled["n"] == 1
 
     async def fat(q, n):
         return [hc.SearchResult(title="t" * 9000, url="https://x.test/")
@@ -405,21 +399,23 @@ def test_net08_provider_infinite_generator_is_bounded(tmp_path):
     cfg = TempConfig(str(tmp_path), {"discovery.max_retries": 0})
 
     class FakeFetcher:
-        _timeout = 2
+        _timeout = 0.2
 
         async def fetch(self, url, strategy):
             return (None, None, "")
 
     p = hc.WebSearchProvider(cfg, FakeFetcher())
+    produced = {"n": 0}
 
     def gen(q, n):
         while True:
+            produced["n"] += 1
             yield hc.SearchResult(title="x", url="https://x.test/")
 
     p.plugin_providers = {"gen": gen}
-    t0 = time.monotonic()
     res = asyncio.run(p.search("q", max_results=5))
-    assert len(res) == 5 and time.monotonic() - t0 < 5
+    assert len(res) == 5
+    assert produced["n"] == 5, "materialization must stop at max_results"
 
 
 def test_net04_epub_total_declared_bomb_uses_capped_fallback():
@@ -441,6 +437,9 @@ def test_net04_epub_total_declared_bomb_uses_capped_fallback():
 def test_net06_curl_child_closes_oversize_stream_promptly():
     """AF-04: on oversize the child must CLOSE the stream, not drain a
     slow-drip body to its end (or the parent's kill timeout)."""
+    child_done = threading.Event()
+    client_closed = threading.Event()
+    handler_done = threading.Event()
 
     class _DripHandler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -451,10 +450,16 @@ def test_net06_curl_child_closes_oversize_stream_promptly():
             try:
                 self.wfile.write(b"x" * 2000)
                 self.wfile.flush()
-                time.sleep(4)
-                self.wfile.write(b"y" * 2000)
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+                # Hold the rest of the body until the child decides: no
+                # wall-clock sleep, so a draining child cannot outrun a timer.
+                child_done.wait(timeout=10)
+                ready, _, _ = select.select([self.connection], [], [], 0.2)
+                if ready and self.connection.recv(1, socket.MSG_PEEK) == b"":
+                    client_closed.set()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                client_closed.set()
+            finally:
+                handler_done.set()
 
         def log_message(self, *a):
             pass
@@ -467,16 +472,19 @@ def test_net06_curl_child_closes_oversize_stream_promptly():
     try:
         payload = {"url": f"http://127.0.0.1:{port}/p", "cookies": {},
                    "headers": {}, "timeout": 10, "max_bytes": 1000}
-        t0 = time.monotonic()
         proc = subprocess.run([sys.executable, "-c", hc._CURL_CHILD],
                               input=json.dumps(payload), capture_output=True,
                               text=True, timeout=30)
-        elapsed = time.monotonic() - t0
         assert proc.returncode == 0, proc.stderr
         out = json.loads(proc.stdout)
         assert out.get("error") == "BODY_TOO_LARGE"
-        assert elapsed < 3, f"child drained the drip instead of closing: {elapsed:.2f}s"
+        child_done.set()
+        handler_done.wait(timeout=2)
+        assert client_closed.is_set(), \
+            "child drained the drip instead of closing the oversize stream"
     finally:
+        child_done.set()
+        handler_done.wait(timeout=2)
         server.shutdown()
 
 
@@ -522,7 +530,7 @@ def test_net06_solver_envelope_end_to_end_413(tmp_path, monkeypatch):
         async def __aexit__(self, *exc):
             return False
 
-        def post(self, url, json=None, timeout=None):  # noqa: A002
+        def post(self, url, json=None, timeout=None, **kwargs):  # noqa: A002
             return _Resp(json or {})
 
     monkeypatch.setattr(hc.aiohttp, "ClientSession", lambda *a, **k: _Session())

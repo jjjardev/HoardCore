@@ -10,11 +10,12 @@
 """
 
 import asyncio
+from functools import partial
 
 import pytest
 
 import hoardcore as hc
-from tests.conftest import TempConfig
+from tests.conftest import TempConfig, make_core, make_solver_fetcher, use_temp_config
 
 # --------------------------------------------------------------------------
 # SSRF redirect legs
@@ -109,8 +110,7 @@ def test_domain_filter_applies_to_or_fallback(tmp_path):
 
 def test_progress_print_routes_to_stderr_when_requested(tmp_path, monkeypatch,
                                                        capsys):
-    cfg = TempConfig(str(tmp_path))
-    monkeypatch.setattr(hc, "ConfigManager", lambda: cfg)
+    use_temp_config(tmp_path, monkeypatch)
     scraper = hc.HoardCore()
     scraper._progress_print("stdout chatter")
     assert "stdout chatter" in capsys.readouterr().out
@@ -129,12 +129,11 @@ def test_local_oversized_file_refused(tmp_path, monkeypatch):
     inputs = tmp_path / "inputs"
     inputs.mkdir()
     (inputs / "big.txt").write_text("x" * 500, encoding="utf-8")
-    cfg = TempConfig(str(tmp_path), overrides={
+    use_temp_config(tmp_path, monkeypatch, {
         "storage.local_dir": str(inputs),
         "storage.root_dir": str(tmp_path / "data"),
         "network.max_body_bytes": 100,
     })
-    monkeypatch.setattr(hc, "ConfigManager", lambda: cfg)
     scraper = hc.HoardCore()
     results = asyncio.run(scraper.local_ingest("big.txt"))
     errors = [r.get("metadata", {}).get("error", "") for r in results]
@@ -271,8 +270,7 @@ def test_solver_urls_reject_non_http_endpoints(tmp_path):
 def test_export_broken_pipe_exits_zero(tmp_path, monkeypatch):
     import sys
 
-    cfg = TempConfig(str(tmp_path))
-    monkeypatch.setattr(hc, "ConfigManager", lambda: cfg)
+    use_temp_config(tmp_path, monkeypatch)
 
     class _FakeOut:
         def write(self, _s):
@@ -316,9 +314,7 @@ def test_corroboration_counts_via_stamped_ledger(tmp_path):
 # --------------------------------------------------------------------------
 
 def _front_scraper(tmp_path, monkeypatch, hits):
-    cfg = TempConfig(str(tmp_path))
-    monkeypatch.setattr(hc, "ConfigManager", lambda: cfg)
-    scraper = hc.HoardCore()
+    scraper = make_core(tmp_path, monkeypatch)
     scraper._search_across_vaults = lambda *a, **k: hits  # type: ignore[method-assign]
     return scraper
 
@@ -389,19 +385,7 @@ def test_pick_fetch_prefers_complete_pdf():
     assert hc.NetworkFetcher._pick_fetch(curl, aio) is curl
 
 
-def _solver_fetcher(tmp_path):
-    cfg = TempConfig(str(tmp_path), overrides={
-        "solver.enabled": True, "solver.url": "http://localhost:8191/v1"})
-    fetcher = hc.NetworkFetcher(cfg)
-
-    async def fake_ensure():
-        return "sid123"
-
-    fetcher._ensure_solver_session = fake_ensure  # type: ignore[method-assign]
-    # Fake solver hosts (t.test) are unresolvable and the SSRF gate is
-    # fail-closed; these tests pin solver-body handling, not the gate.
-    fetcher._ssrf_protected = False
-    return fetcher
+_solver_fetcher = partial(make_solver_fetcher, session_id="sid123")
 
 
 def test_solver_url_mismatch_refused(tmp_path):
@@ -525,9 +509,7 @@ def test_recall_front_reports_entity_drop_reason(tmp_path, monkeypatch):
 
 
 def test_bridge_diagnostics_embeddings_unavailable(tmp_path, monkeypatch):
-    cfg = TempConfig(str(tmp_path),
-                     overrides={"embeddings.enabled": False})
-    monkeypatch.setattr(hc, "ConfigManager", lambda: cfg)
+    use_temp_config(tmp_path, monkeypatch, {"embeddings.enabled": False})
     s = hc.HoardCore()
     diag: dict = {}
     out = s._bridge_candidates(["F1", "F2"], 0.55, 8, diagnostics=diag)

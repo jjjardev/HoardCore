@@ -6,7 +6,7 @@ import os
 import pytest
 
 import hoardcore as hc
-from tests.conftest import TempConfig
+from tests.conftest import TempConfig, use_temp_config
 
 
 def _fetcher(tmp_path, overrides=None):
@@ -80,8 +80,7 @@ def test_default_strategy_is_aggressive(tmp_path):
 
 def test_hoardcore_defaults_fetch_to_aggressive(tmp_path, monkeypatch):
     """HoardCore.fetch with no strategy uses network.default_strategy."""
-    cfg = TempConfig(str(tmp_path))
-    monkeypatch.setattr(hc, "ConfigManager", lambda: cfg)
+    cfg = use_temp_config(tmp_path, monkeypatch)
 
     scraper = hc.HoardCore()
     captured = {}
@@ -98,8 +97,7 @@ def test_hoardcore_defaults_fetch_to_aggressive(tmp_path, monkeypatch):
 def test_fetch_scrape_honors_urls_list(tmp_path, monkeypatch):
     """Regression (the `_` bug): `--urls` on action=scrape must route to the
     batch ingest, never fetch the placeholder positional `_`."""
-    cfg = TempConfig(str(tmp_path))
-    monkeypatch.setattr(hc, "ConfigManager", lambda: cfg)
+    use_temp_config(tmp_path, monkeypatch)
 
     scraper = hc.HoardCore()
     ingested, single_scraped = [], []
@@ -125,8 +123,7 @@ def test_fetch_scrape_honors_urls_list(tmp_path, monkeypatch):
 def test_fetch_crawl_honors_urls_list(tmp_path, monkeypatch):
     """`--urls` on action=crawl ingests the explicit list instead of
     sitemap discovery on the placeholder URL."""
-    cfg = TempConfig(str(tmp_path))
-    monkeypatch.setattr(hc, "ConfigManager", lambda: cfg)
+    use_temp_config(tmp_path, monkeypatch)
 
     scraper = hc.HoardCore()
     ingested, crawled = [], []
@@ -149,8 +146,7 @@ def test_fetch_crawl_honors_urls_list(tmp_path, monkeypatch):
 def test_fetch_scrape_without_urls_still_uses_positional(tmp_path, monkeypatch):
     """action=scrape with no --urls keeps scraping the single positional URL
     (the documented path, unchanged)."""
-    cfg = TempConfig(str(tmp_path))
-    monkeypatch.setattr(hc, "ConfigManager", lambda: cfg)
+    use_temp_config(tmp_path, monkeypatch)
 
     scraper = hc.HoardCore()
     single_scraped = []
@@ -167,8 +163,7 @@ def test_fetch_scrape_without_urls_still_uses_positional(tmp_path, monkeypatch):
 
 def test_hoardcore_scopes_vault_to_subdir(tmp_path, monkeypatch):
     """HoardCore(vault_name='sleep') must point the vault at root_dir/sleep."""
-    cfg = TempConfig(str(tmp_path))
-    monkeypatch.setattr(hc, "ConfigManager", lambda: cfg)
+    use_temp_config(tmp_path, monkeypatch)
 
     scraper = hc.HoardCore(vault_name="sleep")
     assert scraper.vault.root_dir == os.path.join(str(tmp_path), "sleep")
@@ -179,8 +174,7 @@ def test_hoardcore_scopes_vault_to_subdir(tmp_path, monkeypatch):
 def test_cli_discover_zero_is_recall_only(tmp_path, monkeypatch):
     """Regression (the `discover or 5` bug): `--discover 0` on the CLI must
     reach research() as 0 (recall-only), not be rewritten to 5."""
-    cfg = TempConfig(str(tmp_path))
-    monkeypatch.setattr(hc, "ConfigManager", lambda: cfg)
+    use_temp_config(tmp_path, monkeypatch)
     seen = {}
 
     class _FakeHC:
@@ -216,8 +210,7 @@ def test_cli_discover_zero_is_recall_only(tmp_path, monkeypatch):
 def test_fetch_search_honors_max_results(tmp_path, monkeypatch):
     """`--limit`/max_results must cap chunks returned for action=search
     (it was ignored, always using indexer.search_limit)."""
-    cfg = TempConfig(str(tmp_path))
-    monkeypatch.setattr(hc, "ConfigManager", lambda: cfg)
+    cfg = use_temp_config(tmp_path, monkeypatch)
 
     scraper = hc.HoardCore()
     captured = {}
@@ -237,8 +230,7 @@ def test_fetch_search_honors_max_results(tmp_path, monkeypatch):
 def test_discover_and_ingest_honors_limit(tmp_path, monkeypatch):
     """`--limit N` on discover must ingest the top N results (not always
     discovery.top_rank), with a search pool at least as large."""
-    cfg = TempConfig(str(tmp_path))
-    monkeypatch.setattr(hc, "ConfigManager", lambda: cfg)
+    cfg = use_temp_config(tmp_path, monkeypatch)
 
     scraper = hc.HoardCore()
     results = [hc.SearchResult(title=f"t{i}", url=f"https://d.test/{i}")
@@ -266,8 +258,7 @@ def test_discover_and_ingest_honors_limit(tmp_path, monkeypatch):
 def test_crawl_serves_vaulted_chunks_on_cache_hit(tmp_path, monkeypatch):
     """Regression: re-crawling an already-vaulted site must return the stored
     chunks (mirroring _scrape_single), not silently report zero content."""
-    cfg = TempConfig(str(tmp_path))
-    monkeypatch.setattr(hc, "ConfigManager", lambda: cfg)
+    use_temp_config(tmp_path, monkeypatch)
 
     scraper = hc.HoardCore()
 
@@ -357,8 +348,7 @@ def test_is_ad_tracking_url():
 def test_process_document_refuses_http_error_status(tmp_path, monkeypatch):
     """Regression (soft-404): a body delivered with a 4xx/5xx status is an
     error page, not content. It must be refused (junk) rather than indexed."""
-    cfg = TempConfig(str(tmp_path))
-    monkeypatch.setattr(hc, "ConfigManager", lambda: cfg)
+    use_temp_config(tmp_path, monkeypatch)
     scraper = hc.HoardCore()
 
     async def fake_fetch(url, strategy):
@@ -382,8 +372,7 @@ def test_process_document_refuses_http_error_status(tmp_path, monkeypatch):
 def test_research_discover_zero_is_recall_only(tmp_path, monkeypatch):
     """Regression: `--discover 0` must mean "never touch the web", not fall
     back to the config default and run live discovery anyway."""
-    cfg = TempConfig(str(tmp_path))
-    monkeypatch.setattr(hc, "ConfigManager", lambda: cfg)
+    use_temp_config(tmp_path, monkeypatch)
     scraper = hc.HoardCore()
     ran = {"discover": False}
 
@@ -411,8 +400,7 @@ def test_research_reports_filtered_low_confidence(tmp_path, monkeypatch):
     low-confidence hits: it should report the raw count dropped and list the
     filtered sources, so a reduced chunk count reads as an intentional filter
     rather than an under-filled recall."""
-    cfg = TempConfig(str(tmp_path))
-    monkeypatch.setattr(hc, "ConfigManager", lambda: cfg)
+    use_temp_config(tmp_path, monkeypatch)
     scraper = hc.HoardCore()
     scraper._discover_and_ingest = lambda *a, **k: None
 
@@ -445,8 +433,7 @@ def test_research_reports_filtered_low_confidence(tmp_path, monkeypatch):
 def test_research_keep_low_retains_low_confidence(tmp_path, monkeypatch):
     """`keep_low=True` must bypass filter_low and retain low-confidence hits in
     the grounding file (the opt-in for exhaustive/deep hunts)."""
-    cfg = TempConfig(str(tmp_path))
-    monkeypatch.setattr(hc, "ConfigManager", lambda: cfg)
+    use_temp_config(tmp_path, monkeypatch)
     scraper = hc.HoardCore()
     scraper._discover_and_ingest = lambda *a, **k: None
 
@@ -473,8 +460,7 @@ def test_research_keep_low_retains_low_confidence(tmp_path, monkeypatch):
 def test_process_document_skips_ad_tracking_url(tmp_path, monkeypatch):
     """Even if an ad URL reaches the pipeline, it must be refused before any
     fetch or index happens (the crawler-level regression)."""
-    cfg = TempConfig(str(tmp_path))
-    monkeypatch.setattr(hc, "ConfigManager", lambda: cfg)
+    use_temp_config(tmp_path, monkeypatch)
     scraper = hc.HoardCore()
     hit = {"fetched": False}
 
@@ -526,9 +512,8 @@ def test_research_forwards_strategy_to_discovery(tmp_path, monkeypatch):
     """`research` must pass the explicit --strategy to the discovery/ingest step
     instead of silently falling back to the config default. Regression test for
     the bug where `research --strategy aggressive` still fetched with `balanced`."""
-    cfg = TempConfig(str(tmp_path))  # default network.default_strategy = "fast"
-    # Point HoardCore at an isolated temp config, not the real hoardcore.toml.
-    monkeypatch.setattr(hc, "ConfigManager", lambda: cfg)
+    # default network.default_strategy = "fast"; isolated temp config.
+    use_temp_config(tmp_path, monkeypatch)
 
     scraper = hc.HoardCore()
     captured = {}
@@ -554,8 +539,7 @@ def test_research_forwards_strategy_to_discovery(tmp_path, monkeypatch):
 def test_scrape_returns_cached_chunks_on_cache_hit(tmp_path, monkeypatch):
     """`scrape` of an already-vaulted URL must serve the stored chunks instead
     of returning an empty result (no network touched, no re-index)."""
-    cfg = TempConfig(str(tmp_path))
-    monkeypatch.setattr(hc, "ConfigManager", lambda: cfg)
+    use_temp_config(tmp_path, monkeypatch)
 
     scraper = hc.HoardCore()
     url = "https://example.test/cached-doc"
@@ -575,9 +559,9 @@ def test_default_grounding_context_is_suffixed_not_clobbered(tmp_path, monkeypat
     """Regression: two research runs in one day shared the default
     artifacts/YYYY-MM-DD/grounding_context.md, so the second silently wiped
     the first. The default name must uniquify (grounding_context_N.md)."""
-    cfg = TempConfig(str(tmp_path))
-    cfg._overrides["storage.artifacts_dir"] = os.path.join(str(tmp_path), "arts")
-    monkeypatch.setattr(hc, "ConfigManager", lambda: cfg)
+    use_temp_config(
+        tmp_path, monkeypatch,
+        {"storage.artifacts_dir": os.path.join(str(tmp_path), "arts")})
     scraper = hc.HoardCore()
     first = scraper.resolve_artifact_out(None)
     assert first.endswith(os.path.join("grounding", "grounding_context.md"))
@@ -603,8 +587,7 @@ def test_research_emits_citations_block(tmp_path, monkeypatch):
     Links / Citations block. It was previously written after the file was
     closed (`f.write` outside the `with open` block), so `research` raised
     ValueError and the citations were lost from every grounding file."""
-    cfg = TempConfig(str(tmp_path))
-    monkeypatch.setattr(hc, "ConfigManager", lambda: cfg)
+    use_temp_config(tmp_path, monkeypatch)
 
     scraper = hc.HoardCore()
 
@@ -632,8 +615,7 @@ def test_research_emits_citations_block(tmp_path, monkeypatch):
 def test_research_answer_first_skips_discovery(tmp_path, monkeypatch):
     """Adaptive-RAG routing: an existing high-confidence memory hit must
     bypass live DISCOVER entirely; the grounding file flags it."""
-    cfg = TempConfig(str(tmp_path))
-    monkeypatch.setattr(hc, "ConfigManager", lambda: cfg)
+    use_temp_config(tmp_path, monkeypatch)
 
     scraper = hc.HoardCore()
     hit = hc.Chunk(text="cached high-confidence answer body",
@@ -657,8 +639,7 @@ def test_research_answer_first_skips_discovery(tmp_path, monkeypatch):
 
 def test_research_answer_first_disabled_runs_discovery(tmp_path, monkeypatch):
     """--no-answer-first forces live DISCOVER even when memory has a hit."""
-    cfg = TempConfig(str(tmp_path))
-    monkeypatch.setattr(hc, "ConfigManager", lambda: cfg)
+    use_temp_config(tmp_path, monkeypatch)
 
     scraper = hc.HoardCore()
     hit = hc.Chunk(text="cached high-confidence answer body",

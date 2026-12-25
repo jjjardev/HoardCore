@@ -7,7 +7,7 @@ web-discovery action feeds the crawler from a live search query, and an
 entry-point plugin system lets third-party parsers/fetchers/providers/chunkers
 drop in without editing the module.
 
-Usage (short form; legacy `URL --action ...` and `_ --action ...` still work):
+Usage (short form canonical; supported legacy `URL --action ...` and `_ --action ...`):
     python hoardcore.py                                  # quick start
     python hoardcore.py scrape <URL>                     # fetch one page
     python hoardcore.py ingest "u1,u2,u3"                # explicit URL list
@@ -15,8 +15,16 @@ Usage (short form; legacy `URL --action ...` and `_ --action ...` still work):
     python hoardcore.py search "solar" --mode fast       # FTS-only
     python hoardcore.py search "solar" --mode hybrid     # force vector+RRF
     python hoardcore.py verify "..." --hint              # nearest-vault coaching
-    python hoardcore.py check --migrate                  # rebuild at 16 KB pages
+    python hoardcore.py check --migrate                  # rebuild at configured page size
     python hoardcore.py stats                            # vault summary
+
+Sections (single-file layout):
+    1. Data models            2. Configuration manager
+    3. Embedding engine       4. Persistent storage & vault
+    5. Network resilience core 6. Document parsers
+    7. Semantic chunker       8. Crawler (sitemap & robots)
+    9. Web discovery         10. Event bus & plugin system
+   11. Main orchestrator     12. CLI entrypoint
 """
 from __future__ import annotations
 
@@ -25,6 +33,7 @@ __version__ = "0.18.1"
 import argparse
 import asyncio
 import base64
+import contextvars
 import difflib
 import hashlib
 import importlib.metadata
@@ -57,8 +66,9 @@ from html import unescape as _html_unescape
 from itertools import combinations, islice
 from typing import Any, NoReturn
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse, urlunparse
+from urllib.request import HTTPRedirectHandler as _HTTPRedirectHandler
 from urllib.request import Request as _SyncRequest
-from urllib.request import urlopen as _sync_urlopen
+from urllib.request import build_opener as _sync_build_opener
 
 # --- GUARANTEED DEPENDENCIES (Installed via Makefile) ---
 import aiohttp
@@ -99,7 +109,7 @@ RAPIDOCR_AVAILABLE = False
 _BINARY_IMPORTED = False
 
 # numpy is optional but strongly recommended: it makes the brute-force cosine
-# scan 50-100x faster than the pure-Python fallback (B1). fastembed pulls it in
+# scan 50-100x faster than the pure-Python fallback. fastembed pulls it in
 # transitively, but sparse-mode-only installs can live without it.
 try:
     import numpy as _np
@@ -390,9 +400,8 @@ reranker_model = ""        # optional cross-encoder re-ranker applied to the fin
                            # Loads lazily via fastembed on first search.
 
 [research]
-answer_first = true      # skip live DISCOVER when the existing vault already
-                         # returns a high-confidence hit (Adaptive-RAG style:
-                         # most recurring questions need no new retrieval)
+answer_first = true      # skip live DISCOVER only on a confidence='high' AND
+                         # and_hit=true (all-term FTS5) match in the vault
 filter_low = true        # at EMIT, drop duplicate confidence='low' chunks but
                          # keep one low chunk per distinct source (all-low: keep all)
 max_per_source = 2       # cap recall chunks per source URL so one rich page
@@ -408,9 +417,8 @@ facets = "{DEFAULT_SOLVE_FACETS}"
 refinements = "{DEFAULT_SOLVE_REFINEMENTS}"
                          # terms cycled into re-hunt queries for unsaturated fronts
 barrier_patterns = "{DEFAULT_SOLVE_BARRIERS}"
-barrier_classes = true        # regex barrier classes (projection-shortfall,
-                              # challenge, ...) in addition to the phrase list
-                         # phrases that mark a *claimed* barrier in recalled text
+barrier_classes = true        # additional regex barrier-class detector when no
+                              # barrier phrase matched (projection-shortfall, ...)
 bridge_threshold = 0.55   # cosine to a front centroid for a chunk to count as
                          # "near" that front (bridge evidence: near >= 2 fronts)
 bridge_top_k = 8          # max bridge candidates surfaced in the dossier
@@ -422,8 +430,8 @@ required_anchors = ""     # optional comma list: "bacolod,deped" overrides entit
 front_overlap_min = 1     # ... and share >= N distinctive front-query tokens
 relevance_fallback = true # keep the single best chunk when a front would go empty
 topic_anchors = ""        # optional comma list: "dengue,bacolod,aedes" overrides extraction
-answer_first = true       # skip the hunt for a front the task vault already
-                         # answers with a high-confidence hit
+answer_first = true       # skip a front already saturated by >= saturation_min_sources
+                         # front-stamped sources with on-topic quotable chunks
 
 [discovery]
 max_results = 10
@@ -440,7 +448,7 @@ overlap_tokens = 50                  # sliding-window overlap between chunks: N 
                                      # of the previous chunk reopen the next one so
                                      # boundary-split sentences stay in context (CJK-aware)
 strategy = "heading"                 # heading, paragraph, or plugin.<name> for a
-                                     # plugin chunker (throws back to the build-in
+                                     # plugin chunker (throws back to the built-in
                                      # pipeline on any plugin failure)
 
 [retrieval]
@@ -470,13 +478,15 @@ hint_vector = false       # opt-in: add a semantic (vector) assist to
 """
 
 class ConfigManager:
+    """Load, merge and cache HoardCore TOML configuration."""
+
     CONFIG_PATH = "hoardcore.toml"
     _instance = None
 
-    def __new__(cls, config_path: str | None = None):
+    def __new__(cls, config_path: str | None = None) -> ConfigManager:
         # Singleton ONLY on the default path. A per-instance config_path must
         # build a fresh, independent instance so callers can point at a
-        # non-default file without shared-state contamination (D2).
+        # non-default file without shared-state contamination.
         if config_path is None:
             if cls._instance is None:
                 cls._instance = super().__new__(cls)
@@ -574,7 +584,7 @@ class ConfigManager:
         return value
 
 # =============================================================================
-# 2.5 EMBEDDING ENGINE (Vector basis for hybrid retrieval)
+# 3. EMBEDDING ENGINE (Vector basis for hybrid retrieval)
 # =============================================================================
 
 # Embedding dimensions of the models documented in DEFAULT_CONFIG, known
@@ -589,6 +599,8 @@ _KNOWN_DENSE_DIMS: dict[str, int] = {
     "BAAI/bge-small-zh-v1.5": 512,
 }
 
+
+# --- Shared hashing, text & claim normalization ---
 
 def _fnv1a(data: bytes) -> int:
     """FNV-1a 64-bit hash. Deterministic feature hashing for the sparse fallback."""
@@ -696,6 +708,22 @@ def normalize_claim(text: str) -> str:
     # casefold (not lower): full Unicode case folding, so "STRASSE" ≡ "straße"
     # and final sigma ς ≡ σ, matching the documented typography-blind promise.
     return re.sub(r"\s+", " ", norm).strip().casefold()
+
+
+def _width_like_fragments(fragment: str) -> list[str]:
+    """Width-folded LIKE candidate variants for typography-blind verify.
+
+    SQLite lower()/LIKE and the unicode61 FTS tokenizer do not NFKC-fold
+    full-width letters/digits, so a stored "ＡＢＣ" row would never be
+    shortlisted for an "ABC" claim (or the reverse). Over-widening here is
+    sound: `normalize_claim` remains the authoritative verdict on each
+    candidate row."""
+    nfkc = unicodedata.normalize("NFKC", fragment)
+    expanded = "".join(
+        "\u3000" if ch == " " else (
+            chr(ord(ch) + 0xFEE0) if 0x21 <= ord(ch) <= 0x7E else ch)
+        for ch in nfkc)
+    return list(dict.fromkeys([fragment, nfkc, expanded]))
 
 
 def _tidy_markdown_text(text: str) -> str:
@@ -946,7 +974,7 @@ class EmbeddingsEngine:
         configuration. The fingerprint captures every knob that changes the
         stored bytes (mode, stored dim, mrl truncation, quantize, and the
         dense model name), so a cache hit is only ever served when it was
-        built with today's embedding settings (A9).
+        built with today's embedding settings.
         """
         model = str(self.config.get('embeddings.dense_model', 'BAAI/bge-small-en-v1.5'))
         parts = "|".join((self.mode, str(self.dim), self.quantize,
@@ -1164,7 +1192,7 @@ class EmbeddingsEngine:
         Vectors are stored L2-normalized at build time, so a plain dot product
         equals cosine. int8-quantized vectors are exactly `dim` bytes; float32
         are `dim * 4`. Any other payload length signals corruption or a stale
-        embedding format, and is surfaced instead of silently truncated (A7),
+        embedding format, and is surfaced instead of silently truncated,
         so mismatches are never hidden by a plausible-but-wrong score.
         """
         int8_desc = (dim, dim)
@@ -1205,7 +1233,7 @@ class EmbeddingsEngine:
         return float(sum(x * y for x, y in zip(va, vb, strict=True)))
 
 # =============================================================================
-# 3. PERSISTENT STORAGE & VAULT (SQLite + Filesystem)
+# 4. PERSISTENT STORAGE & VAULT (SQLite + Filesystem)
 # =============================================================================
 
 # Ingest pipeline tuning (kept modest to stay lightweight)
@@ -1225,7 +1253,7 @@ CONNECTION_POOL_SIZE = _env_int("HC_POOL_SIZE", 8)
 PIPELINE_QUEUE_SIZE  = 20
 WORKER_THREADS       = _env_int("HC_WORKERS", 4)
 
-# Schema versioning (G3): PRAGMA user_version is the source of truth.
+# Schema versioning: PRAGMA user_version is the source of truth.
 # 0 = legacy unversioned vault (pre-0.9.0 inline migrations still run), which
 # gets stamped to _SCHEMA_VERSION on open. Future schema changes bump the
 # constant and append a (description, DDL) entry to _SCHEMA_MIGRATIONS — never
@@ -1305,7 +1333,7 @@ class ConnectionPool:
                 return conn
             except sqlite3.Error:
                 # Discard the dead connection so its fd/WAL handles aren't
-                # leaked, and hand out a fresh one in its place (S5).
+                # leaked, and hand out a fresh one in its place.
                 with suppress(Exception):
                     conn.close()
                 return self._create_connection()
@@ -1326,6 +1354,29 @@ class ConnectionPool:
             with suppress(Exception):
                 self._pool.get_nowait().close()
 
+# Single source for the documents table schema, shared by the legacy rebuild
+# and normal creation paths so both can never drift apart.
+_DOCUMENTS_DDL = """
+    CREATE TABLE documents (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        url TEXT,
+        domain TEXT,
+        file_name TEXT,
+        content_type TEXT,
+        fetched_at REAL,
+        parser_used TEXT,
+        quality_score REAL,
+        total_chunks INTEGER,
+        metadata_json TEXT,
+        version INTEGER NOT NULL DEFAULT 1,
+        content_hash TEXT,
+        UNIQUE(url, version)
+    )
+"""
+_DOCUMENTS_DDL_IF_NOT_EXISTS = _DOCUMENTS_DDL.replace(
+    "CREATE TABLE documents", "CREATE TABLE IF NOT EXISTS documents", 1)
+
+
 class VaultManager:
     """Handles SQLite FTS indexing and filesystem storage."""
 
@@ -1341,7 +1392,11 @@ class VaultManager:
             # Guard against path traversal: a vault name must be a single
             # path-safe token (no separators, '..', or leading dots).
             safe = re.sub(r'[^A-Za-z0-9._-]+', '-', vault_name).strip('.-')
-            if not safe or safe != vault_name:
+            if not safe:
+                # An empty sanitized name ("..", ".", "---") must never alias
+                # the shared default vault: refuse instead of falling back.
+                raise ValueError(f"invalid vault name: {vault_name!r}")
+            if safe != vault_name:
                 logger.warning(
                     f"Sanitized vault name {vault_name!r} -> {safe!r}"
                 )
@@ -1423,6 +1478,35 @@ class VaultManager:
         finally:
             self._pool.put(conn)
 
+    @staticmethod
+    def _fetched_at_by_url(cursor: sqlite3.Cursor,
+                           urls: list[str]) -> dict[str, float]:
+        """Latest document fetch timestamp per URL (for recency decay)."""
+        if not urls:
+            return {}
+        out: dict[str, float] = {}
+        for i in range(0, len(urls), _MAX_SQL_VARIABLES):
+            batch = urls[i:i + _MAX_SQL_VARIABLES]
+            placeholders = ",".join("?" * len(batch))
+            cursor.execute(
+                f"SELECT url, MAX(fetched_at) FROM documents "  # nosec B608
+                f"WHERE url IN ({placeholders}) GROUP BY url",
+                batch,
+            )
+            out.update(cursor.fetchall())
+        return out
+
+    @staticmethod
+    def _write_vector_rows(cursor: sqlite3.Cursor,
+                           vec_rows: list[tuple[int, str, Any]]) -> None:
+        """Persist a batch of (chunk_rowid, url, vector) rows."""
+        if vec_rows:
+            cursor.executemany(
+                "INSERT OR REPLACE INTO chunk_vectors "
+                "(chunk_rowid, url, vector) VALUES (?, ?, ?)",
+                vec_rows,
+            )
+
     def _init_db(self) -> None:
         """Initialize SQLite with FTS5 virtual table."""
         with self._db() as (_conn, cursor):
@@ -1441,23 +1525,7 @@ class VaultManager:
             if row and "version" not in (row[0] or ""):
                 logger.info("Migrating documents table to v0.6.0 schema (WORM versions).")
                 cursor.execute("ALTER TABLE documents RENAME TO documents_old")
-                cursor.execute("""
-                    CREATE TABLE documents (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        url TEXT,
-                        domain TEXT,
-                        file_name TEXT,
-                        content_type TEXT,
-                        fetched_at REAL,
-                        parser_used TEXT,
-                        quality_score REAL,
-                        total_chunks INTEGER,
-                        metadata_json TEXT,
-                        version INTEGER NOT NULL DEFAULT 1,
-                        content_hash TEXT,
-                        UNIQUE(url, version)
-                    )
-                """)
+                cursor.execute(_DOCUMENTS_DDL)
                 cursor.execute("""
                     INSERT INTO documents (
                         id, url, domain, file_name, content_type, fetched_at,
@@ -1472,23 +1540,7 @@ class VaultManager:
                 cursor.execute("DROP TABLE documents_old")
 
             # Main table for metadata
-            cursor.execute("""
-                CREATE TABLE IF NOT EXISTS documents (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    url TEXT,
-                    domain TEXT,
-                    file_name TEXT,
-                    content_type TEXT,
-                    fetched_at REAL,
-                    parser_used TEXT,
-                    quality_score REAL,
-                    total_chunks INTEGER,
-                    metadata_json TEXT,
-                    version INTEGER NOT NULL DEFAULT 1,
-                    content_hash TEXT,
-                    UNIQUE(url, version)
-                )
-            """)
+            cursor.execute(_DOCUMENTS_DDL_IF_NOT_EXISTS)
 
             # Cross-URL occurrence ledger for site-chrome detection at RECALL.
             # A chunk whose text appears on N distinct URLs is boilerplate
@@ -1548,7 +1600,7 @@ class VaultManager:
 
             # No automatic cascade on document delete: chunks_fts rows carry no
             # version column, so a URL-scoped DELETE would nuke every version's
-            # chunks on a single-row surgery (S6). Nothing in the normal flow
+            # chunks on a single-row surgery. Nothing in the normal flow
             # deletes documents (WORM append-only), so the old URL-scoped
             # trigger is dropped to remove that data-loss trap; users pruning
             # rows by hand own the chunks accordingly.
@@ -1565,7 +1617,7 @@ class VaultManager:
             """)
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_chunk_vec_url ON chunk_vectors(url)")
 
-            # Recency weighting (P1.2) looks up documents by (url, fetched_at);
+            # Recency weighting looks up documents by (url, fetched_at);
             # this index turns those searches from O(N) scans into index seeks.
             cursor.execute(
                 "CREATE INDEX IF NOT EXISTS idx_documents_url_fetched "
@@ -1577,7 +1629,7 @@ class VaultManager:
             # embed_fp stores the embedding-config fingerprint that built the
             # vector; a cache entry is only served when its fingerprint matches
             # the current embedding settings (model/dim/mrl/quantize), so a
-            # stale cross-model vector can never be reused (A9).
+            # stale cross-model vector can never be reused.
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS chunk_vectors_ca (
                     chunk_hash TEXT PRIMARY KEY,
@@ -1620,7 +1672,7 @@ class VaultManager:
                 "ON chunks_simhash(bucket)"
             )
 
-            # --- Schema versioning (G3) ---
+            # --- Schema versioning ---
             # PRAGMA user_version is the single source of truth. 0 marks a
             # legacy (pre-0.9.0) vault: the inline migrations above already
             # brought the schema current, so stamp it to baseline. Newer
@@ -1672,7 +1724,7 @@ class VaultManager:
         name = re.sub(r'\?.*$', '', name)
         # Sanitize characters that are illegal in filenames on some platforms
         # (Windows `:`/`*`, path separators, etc.) instead of hoping the URL
-        # author cooperated (C6).
+        # author cooperated.
         name = re.sub(r'[^A-Za-z0-9._-]+', '_', name).strip('.-') or 'index'
         if not name:
             name = hashlib.blake2b(url.encode(), digest_size=8).hexdigest()[:16]
@@ -1688,7 +1740,7 @@ class VaultManager:
         ext = ext_map.get(content_type, '.bin')
         # Ensure unique by hashing. BLAKE2b-64 (16 hex chars) has a negligible
         # collision risk, vs the old 24-bit MD5 suffix which hit a 50% collision
-        # probability around 4k URLs and silently overwrote files (C2).
+        # probability around 4k URLs and silently overwrote files.
         hash_suffix = hashlib.blake2b(url.encode(), digest_size=8).hexdigest()[:16]
         return f"{name}_{hash_suffix}{ext}"
 
@@ -1930,12 +1982,7 @@ class VaultManager:
                 vec = vec_by_hash.get(c_hash)
                 if vec:
                     vec_rows.append((rowid, url, vec))
-        if vec_rows:
-            cursor.executemany(
-                "INSERT OR REPLACE INTO chunk_vectors "
-                "(chunk_rowid, url, vector) VALUES (?, ?, ?)",
-                vec_rows,
-            )
+        self._write_vector_rows(cursor, vec_rows)
         return version, embed_jobs
 
     def index_document(self, url: str, chunks: list[Chunk], meta: dict[str, Any]) -> None:
@@ -1979,15 +2026,10 @@ class VaultManager:
                     for rowid, c_hash, _text in embed_jobs
                     if vec_by_hash.get(c_hash) is not None
                 ]
-                if vec_rows:
-                    cursor.executemany(
-                        "INSERT OR REPLACE INTO chunk_vectors "
-                        "(chunk_rowid, url, vector) VALUES (?, ?, ?)",
-                        vec_rows,
-                    )
+                self._write_vector_rows(cursor, vec_rows)
             self._record_simhashes(cursor, url, chunks)
 
-        # chunk_vectors changed; drop the stale vector-scan matrix (S1).
+        # chunk_vectors changed; drop the stale vector-scan matrix.
         self._vec_mat_cache.clear()
 
         if self.bus is not None:
@@ -2122,10 +2164,10 @@ class VaultManager:
         # Select chunks that are missing a vector OR carry a wrong-dimension one,
         # in keyset-paginated batches: each batch is its own committed
         # transaction and the scan advances by rowid, so (a) a long backfill
-        # stays resumable (B5) and never pins a giant write transaction, and
+        # stays resumable and never pins a giant write transaction, and
         # (b) we never INSERT into chunk_vectors while a cursor over a JOIN on
         # chunk_vectors is open — SQLite gives undefined results for rows
-        # inserted during a scan, which could skip or double rows (B5).
+        # inserted during a scan, which could skip or double rows.
         count = 0
         embed_fp = self.embeddings.fingerprint()
         batch_sz = max(1, int(self.config.get('embeddings.batch_size', 16) or 0) or 16)
@@ -2158,7 +2200,7 @@ class VaultManager:
             if not rows:
                 break
             last_rowid = rows[-1][0]
-            # Batched embedding (wired v0.16.0): one model forward pass
+            # Batched embedding: one model forward pass
             # per slice instead of one call per row — ~batch_size-x fewer
             # model invocations during rebuilds. Per-item fallback keeps
             # single bad rows non-fatal.
@@ -2176,13 +2218,8 @@ class VaultManager:
                         for (rowid, url, _text), vec in zip(sl, vecs, strict=False)
                         if vec
                     ]
-                    if vec_rows:
-                        cursor.executemany(
-                            "INSERT OR REPLACE INTO chunk_vectors "
-                            "(chunk_rowid, url, vector) VALUES (?, ?, ?)",
-                            vec_rows,
-                        )
-                        count += len(vec_rows)
+                    self._write_vector_rows(cursor, vec_rows)
+                    count += len(vec_rows)
         if count:
             logger.info(f"Backfilled {count} chunk embeddings.")
             self._vec_mat_cache.clear()
@@ -2266,7 +2303,7 @@ class VaultManager:
         # Phase 1: for each URL, the total FTS chunk count must equal the sum of
         # the declared chunk counts across all of that URL's document versions
         # (WORM means one URL may span several version rows). Two GROUP BY
-        # queries joined as dicts — not a COUNT query per URL (B4 N+1).
+        # queries joined as dicts — not a COUNT query per URL.
         with self._db() as (_conn, cursor):
             declared_by_url = dict(cursor.execute(
                 "SELECT url, SUM(total_chunks) FROM documents GROUP BY url"
@@ -2332,7 +2369,7 @@ class VaultManager:
         Counts sources (distinct URLs), document versions, chunks, embedded
         vectors, schema version and page size — the numbers a promotion or
         maintenance pass needs to quantify the vault. Uses single aggregate
-        queries (B4 N+1 discipline).
+        queries (batched, not one COUNT per URL).
         """
         with self._db() as (_conn, cursor):
             sources = cursor.execute(
@@ -2431,9 +2468,9 @@ class VaultManager:
         page without touching live connections, preserving all data.
 
         Returns "migrated" if the vault was rewritten, "already" if it was
-        already at the target size, or "failed" if the rewrite failed. The
-        three outcomes used to collapse into True/False, which made the CLI
-        report failures as "already at target".
+        already at the target size, or "failed" if the rewrite failed. Three
+        distinct outcomes let the CLI surface a failed rebuild instead of
+        silently reporting it as "already at target".
         """
         target = int(target or self.page_size)
         with self._db() as (_conn, cursor):
@@ -2479,7 +2516,8 @@ class VaultManager:
         for suffix in ("-wal", "-shm"):
             with suppress(FileNotFoundError):
                 os.remove(self.db_path + suffix)
-        self._pool = ConnectionPool(self.db_path, CONNECTION_POOL_SIZE, self.page_size)
+        self.page_size = target
+        self._pool = ConnectionPool(self.db_path, CONNECTION_POOL_SIZE, target)
         logger.info(f"Vault page size migrated {current} -> {target} bytes.")
         return "migrated"
 
@@ -2543,9 +2581,9 @@ class VaultManager:
         # chunk hashes so cached and freshly embedded vectors share one lookup.
         results: list[bytes | None] = [None] * len(pending_texts)
         embedded: dict[str, bytes] = {}
-        # A sentinel is pushed to the WORK queue (not result_q) and consumed by
-        # the workers themselves, so shutdown can never race with the consumer
-        # (A11). The reader then collects exactly len(work_batches) results.
+        # A sentinel is pushed to the WORK queue (not result_q) and consumed
+        # by the workers themselves, so shutdown never races the consumer.
+        # The reader then collects exactly len(work_batches) results.
         sentinel = (-1, None)
 
         def _embed_worker() -> None:
@@ -2623,7 +2661,7 @@ class VaultManager:
                     "(chunk_hash, vector, embed_fp) VALUES (?, ?, ?)",
                     [(h, v, embed_fp) for h, v in embedded.items()],
                 )
-        # chunk_vectors changed; drop the stale vector-scan matrix (S1).
+        # chunk_vectors changed; drop the stale vector-scan matrix.
         self._vec_mat_cache.clear()
         if self.bus is not None:
             for h in embedded:
@@ -3145,13 +3183,16 @@ class VaultManager:
         hit is always kept regardless of source, so relevance stays first.
         Reads the FTS candidate pool in a SINGLE query (fetching the full rows
         once and stashing them by rowid) instead of a second rowid-IN round
-        trip for the fast path and the fused result set (B3)."""
+        trip for the fast path and the fused result set."""
         if not query or not query.strip():
             return []
         if limit is None or limit <= 0:
             return []  # a request for zero chunks is honored on every path
         k = 60  # RRF constant
-        fts_pool = int(self.config.get('indexer.search_limit', 20) * 3)
+        # Scale the candidate pool with the requested limit so
+        # `search --limit N > 60` (or a large research --recall) never
+        # under-fills when the vault contains enough matching rows.
+        fts_pool = max(limit, int(self.config.get('indexer.search_limit', 20) * 3))
         vec_pool = self.config.get('embeddings.top_k', 40)
 
         with self._db() as (_conn, cursor):
@@ -3164,7 +3205,7 @@ class VaultManager:
                 fts_params.append(f'%{domain}%')
             # A query with no FTS tokens (e.g. "*", operators only) still has
             # semantic content the embedding model can match: run the vector
-            # scan alone instead of returning [] (A6).
+            # scan alone instead of returning [].
             fts_rows: list[tuple[int, str]] = []
             # Rowids from the strict AND query (before any OR rescue): the
             # absolute keyword signal answer-first gates key on, since OR
@@ -3178,11 +3219,11 @@ class VaultManager:
                 fts_rows = [(rid, url) for rid, url, _hp, _text, _mj in full_rows]
                 and_rids = {rid for rid, _u in fts_rows}
                 # Metadata is parsed ONCE here and shared by the fast path and
-                # the fused result assembly (it used to be json.loads'd twice).
+                # the fused result assembly.
                 row_by_id = {rid: (url, hp, text, json.loads(mj))
                              for rid, url, hp, text, mj in full_rows}
 
-            # --- FTS5 strong-signal fast path (P1.1) ---
+            # --- FTS5 strong-signal fast path ---
             # When the FTS5 AND-match alone fills the requested result set, the
             # query is a strong keyword signal: skip the (more expensive) vector
             # scan entirely and return the FTS ranking directly. Tagged
@@ -3191,7 +3232,7 @@ class VaultManager:
                     and len(fts_rows) >= limit):
                 # Recency weighting must apply uniformly: without it, a 2-year-old
                 # keyword match would rank identically to a fresh page even when
-                # recency_half_life_days is configured (A3). We reorder the FTS
+                # recency_half_life_days is configured. We reorder the FTS
                 # candidates by recency decay — with the bm25 rank position as
                 # the tie-breaker, so decay never discards relevance entirely.
                 half_life = float(self.config.get('embeddings.recency_half_life_days', 0) or 0)
@@ -3199,15 +3240,7 @@ class VaultManager:
                 if half_life > 0 and ordered:
                     now = time.time()
                     urls = list({u for _rid, u in ordered if u})
-                    fetched_by_url: dict[str, float] = {}
-                    if urls:
-                        placeholders = ",".join("?" * len(urls))
-                        cursor.execute(
-                            f"SELECT url, MAX(fetched_at) FROM documents "  # nosec B608
-                            f"WHERE url IN ({placeholders}) GROUP BY url",
-                            urls,
-                        )
-                        fetched_by_url = dict(cursor.fetchall())
+                    fetched_by_url = self._fetched_at_by_url(cursor, urls)
 
                     rank_by_rid = {rid: i for i, (rid, _u) in enumerate(ordered)}
 
@@ -3261,7 +3294,7 @@ class VaultManager:
                 self._stamp_corroboration(cursor, merged_hits)
                 return merged_hits
 
-            # --- OR-fallback for keyword-backed candidates (A-OR) ---
+            # --- OR-fallback for keyword-backed candidates ---
             # A long research question whose strict AND-match is empty (any one
             # absent term zeroes the whole AND) would otherwise fall through to
             # a pure-vector search, tagging every hit 'medium' because no FTS
@@ -3325,21 +3358,15 @@ class VaultManager:
             url_by_rid: dict[int, str] = dict(fts_rows)
             url_by_rid.update({rid: u for _s, rid, u in scored})
 
-            # --- Recency weighting (P1.2) ---
+            # --- Recency weighting ---
             # Optionally dampen stale hits: rrf *= 0.5 ** (age_days / half_life).
             # Half-life is 0 (disabled) by default.
             half_life = float(self.config.get('embeddings.recency_half_life_days', 0) or 0)
             if half_life > 0 and rrf:
                 now = time.time()
                 urls = list({u for u in url_by_rid.values() if u})
-                if urls:
-                    placeholders = ",".join("?" * len(urls))
-                    cursor.execute(
-                        f"SELECT url, MAX(fetched_at) FROM documents "  # nosec B608
-                        f"WHERE url IN ({placeholders}) GROUP BY url",
-                        urls,
-                    )
-                    fetched_by_url = dict(cursor.fetchall())
+                fetched_by_url = self._fetched_at_by_url(cursor, urls)
+                if fetched_by_url:
                     for rid, url in url_by_rid.items():
                         fetched = fetched_by_url.get(url)
                         if fetched:
@@ -3412,7 +3439,7 @@ class VaultManager:
             results: list[Chunk] = []
             if ids:
                 # Fetch only the rows the single FTS query did not already
-                # return (vector-only hits), then assemble in RRF order (B3).
+                # return (vector-only hits), then assemble in RRF order.
                 missing = [rid for rid in ids if rid not in row_by_id]
                 fetched_by_id: dict[int, tuple[str, str, str, dict[str, Any]]] = {}
                 if missing:
@@ -3479,16 +3506,22 @@ class VaultManager:
         return results
 
 # =============================================================================
-# 4. NETWORK RESILIENCE CORE
+# 5. NETWORK RESILIENCE CORE
 # =============================================================================
+
+# Task-local solver routing: a session's owning endpoint must never leak into
+# a concurrently destroying coroutine (contextvars isolates each asyncio task).
+_SOLVER_ROUTE: contextvars.ContextVar[dict[str, str | None] | None] = (
+    contextvars.ContextVar("hoardcore_solver_route", default=None)
+)
 
 # Live NetworkFetchers (weak: an unreferenced fetcher drops out by itself).
 # The shared aiohttp session intentionally outlives a single fetch, so the
-# CLI's main() closes whatever is still open in a finally block — without
-# this, every run used to end with an "Unclosed client session" warning.
+# CLI's main() closes whatever is still open in a finally block so runs
+# never end with an "Unclosed client session" warning.
 _LIVE_FETCHERS: weakref.WeakSet[NetworkFetcher] = weakref.WeakSet()
 
-# Daemon-thread executor for sync plugin calls (AF-06): `wait_for` can
+# Daemon-thread executor for sync plugin calls: `wait_for` can
 # abandon a hung sync plugin, but the default executor's non-daemon
 # threads are joined at interpreter exit and would hang the process on
 # the very plugin the timeout just gave up on. (ThreadPoolExecutor has
@@ -3515,12 +3548,12 @@ class _DaemonPluginExecutor(ThreadPoolExecutor):
             except BaseException as e:  # surfaced via the future
                 fut.set_exception(e)
 
-    def submit(self, fn, *args, **kwargs):
+    def submit(self, fn, *args, **kwargs) -> Future:
         fut: Future = Future()
         if kwargs:
             _orig = fn
 
-            def _shim(*a, _kw=kwargs):
+            def _shim(*a, _kw=kwargs) -> Any:
                 return _orig(*a, **_kw)
 
             fn = _shim
@@ -3556,12 +3589,22 @@ async def _read_body_capped(content: Any, cap: int) -> bytes | None:
     return bytes(buf)
 
 
+class _NoRedirectHandler(_HTTPRedirectHandler):
+    """Refuse redirect replies instead of replaying a POST elsewhere."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def _solver_destroy_sync(sid: str, urls: tuple[str, ...]) -> bool:
-    """Best-effort synchronous `sessions.destroy` for a weakref finalizer
-    (HC-LC-10): runs when a fetcher is dropped without `aclose()`, when
-    no event loop can be assumed. Tries each endpoint in order until one
-    acknowledges; every failure is swallowed (a finalizer must never
-    raise) and the solver-side session self-expires upstream."""
+    """Best-effort synchronous `sessions.destroy` for a weakref finalizer.
+
+    Runs when a fetcher is dropped without `aclose()` and no event loop can be
+    assumed. Tries each endpoint in order until one acknowledges; redirects
+    are not followed (a solver POST must never be replayed off-host). Every
+    failure is swallowed and the solver-side session self-expires upstream.
+    """
+    opener = _sync_build_opener(_NoRedirectHandler)
     for url in urls:
         try:
             req = _SyncRequest(  # nosec B310 - solver endpoints are operator-configured http(s)
@@ -3570,7 +3613,7 @@ def _solver_destroy_sync(sid: str, urls: tuple[str, ...]) -> bool:
                                  "session": sid}).encode("utf-8"),
                 headers={"Content-Type": "application/json"},
                 method="POST")
-            with _sync_urlopen(req, timeout=5) as resp:  # nosec B310
+            with opener.open(req, timeout=5) as resp:  # nosec B310
                 body = json.loads(resp.read().decode("utf-8", "ignore") or "{}")
                 if body.get("status") == "ok":
                     return True
@@ -3620,22 +3663,23 @@ class NetworkFetcher:
         # Reuse one browser session for the whole run (see _ensure_solver_session).
         self._solver_reuse = bool(config.get('solver.session_reuse', True))
         self._solver_session: str | None = None
-        # HC-LC-01: the endpoint that CREATED the session. A session id is
+        # the endpoint that CREATED the session. A session id is
         # only meaningful on its owning solver, so session-scoped commands
         # route there first instead of replaying the endpoint list.
         self._solver_session_url: str | None = None
         # True once creation has been acknowledged; a sid assigned before
-        # the create await (HC-LC-09) is tracked but not yet established,
+        # the create await is tracked but not yet established,
         # so concurrent ensures still serialize on the create lock.
         self._solver_session_established = False
-        # HC-LC-08: a destroy that was not acknowledged. The sid is kept
+        # a destroy that was not acknowledged. The sid is kept
         # (not forgotten at swap time) so the next close retries it.
         self._solver_pending_destroy: tuple[str, str | None] | None = None
+        # Overflow queue for multiple unacknowledged destroys (a primary slot
+        # alone silently dropped a second sid on a cancelled create).
+        self._solver_pending_destroy_extra: list[tuple[str, str | None]] = []
         self._solver_last_ok_url: str | None = None
         self._solver_last_tried_url: str | None = None
-        self._solver_preferred_url: str | None = None
-        self._solver_preferred_sid: str | None = None
-        # sid -> weakref.finalize handle (HC-LC-10). A registry, not a
+        # sid -> weakref.finalize handle. A registry, not a
         # single slot: a pending/unestablished sid and a newer live sid
         # can coexist, and each keeps its own dropped-fetcher net.
         self._solver_finalizers: dict[str, Any] = {}
@@ -3672,7 +3716,7 @@ class NetworkFetcher:
         self._aio_session: aiohttp.ClientSession | None = None
         self._aio_session_loop: asyncio.AbstractEventLoop | None = None
         # Plugin fetchers (hoardcore.fetchers entry points), appended to the
-        # strategy fallback chain (G1). Signature: async fn(url) -> tuple or
+        # strategy fallback chain. Signature: async fn(url) -> tuple or
         # None, or a plain callable returning (text|None, binary|None, ctype,
         # status).
         self.plugin_fetchers: dict[str, Any] = {}
@@ -3809,7 +3853,7 @@ class NetworkFetcher:
         Unpatched (the real gate): a single `_validate_url_target_reason`
         call decides both refusal and classification — classifying from a
         second DNS lookup could disagree with the first under a flapping
-        resolver (AF-07). Patched (test doubles): the double decides
+        resolver. Patched (test doubles): the double decides
         refusal; the reason function only classifies an already-refused
         target."""
         if type(self).validate_url_target is type(self)._real_validate_func:
@@ -3906,7 +3950,7 @@ class NetworkFetcher:
                 raise RuntimeError("PREFLIGHT_ERROR")
             if _gate != "ok":
                 # A SSRF block is a security refusal, NOT a Cloudflare
-                # cookie expiry — propagate under its own marker (S4).
+                # cookie expiry — propagate under its own marker.
                 logger.warning(f"Preflight: SSRF guard refused target {url}")
                 raise RuntimeError("SSRF_BLOCKED")
 
@@ -3933,7 +3977,7 @@ class NetworkFetcher:
             # 5xx), abort the fetch rather than proceed — but under an honest
             # marker, because proceeding can hit Cloudflare with a request the
             # probe already rejected, and calling this "cookie expired" would
-            # send the user debugging the wrong thing (C1).
+            # send the user debugging the wrong thing.
             logger.warning(f"Preflight check failed for {url}: {e}")
             raise RuntimeError("PREFLIGHT_ERROR") from e
 
@@ -3973,7 +4017,7 @@ class NetworkFetcher:
         Redirects are followed MANUALLY (`allow_redirects=False` + resolving
         each `Location`) so every hop is re-validated against the SSRF gate
         before it is fetched — a redirect into a private/metadata address is
-        refused instead of silently followed (C1).
+        refused instead of silently followed.
         """
         cookies = self._parse_cookies()
         timeout = ClientTimeout(total=self._timeout)
@@ -4143,12 +4187,11 @@ class NetworkFetcher:
                           timeout: ClientTimeout) -> dict[str, Any] | None:
         """POST one command to the solver endpoint; return its JSON body or None.
 
-        Endpoint discipline (HC-LC-01/11):
+        Endpoint discipline:
 
         - Session-scoped commands route ONLY to the endpoint that created
           the session (`_solver_preferred_url` override for that sid, else
-          the tracked owner); a sid sent to any other solver is meaningless
-          (RG-10). Stateless commands keep the full ordered fallback list.
+          the tracked owner); a sid sent to any other solver is meaningless. Stateless commands keep the full ordered fallback list.
         - Failover happens on connection errors (request never sent) — and,
           for `request.get`/`sessions.create`, on HTTP-error or error-status
           replies. Timeouts are AMBIGUOUS (the command may have executed):
@@ -4156,19 +4199,19 @@ class NetworkFetcher:
           strand a twin session with the same sid on a second server.
         - `sessions.create`/`sessions.destroy` never replay on a non-200
           reply; the caller decides (stateless fallback / pending-destroy
-          retry) with the failure visible at warning level (HC-LC-07).
+          retry) with the failure visible at warning level.
         """
         _cmd = str(payload.get("cmd") or "")
         urls = list(self._solver_urls)
         _owner = None
+        _route = _SOLVER_ROUTE.get()
         if payload.get("session"):
-            if self._solver_preferred_sid is not None \
-                    and payload.get("session") == self._solver_preferred_sid:
-                _owner = self._solver_preferred_url
+            if _route and _route.get("sid") == payload.get("session"):
+                _owner = _route.get("url")
             elif payload.get("session") == self._solver_session:
                 _owner = self._solver_session_url
         if _owner is not None and payload.get("session"):
-            # RG-10: a session id is meaningless on any other solver —
+            # a session id is meaningless on any other solver —
             # route session-scoped commands ONLY to the owner. (Stateless
             # commands keep the full ordered fallback list.)
             urls = [_owner]
@@ -4184,12 +4227,16 @@ class NetworkFetcher:
             self._solver_last_tried_url = url
             try:
                 async with aiohttp.ClientSession() as session, session.post(
-                    url, json=payload, timeout=timeout
+                    url, json=payload, timeout=timeout, allow_redirects=False
                 ) as resp:
                     if resp.status != 200:
                         logger.warning(
                             f"FlareSolverr: {url} returned HTTP {resp.status}")
-                        if _cmd in ("sessions.create", "sessions.destroy"):
+                        # An HTTP-error status from the session owner is an
+                        # explicit error reply, NOT transport unreachability
+                        # (data is None): never drop a reusable session on it.
+                        if (_cmd in ("sessions.create", "sessions.destroy")
+                                or _owner is not None):
                             return {"status": "error",
                                     "message": f"HTTP {resp.status} from {url}"}
                         continue
@@ -4206,7 +4253,7 @@ class NetworkFetcher:
                     else:
                         body = await resp.json()
                     if _cmd == "sessions.create":
-                        # Only create records the owner (RG-11: a racing
+                        # Only create records the owner (a racing
                         # request.get must not overwrite the create verdict).
                         self._solver_last_ok_url = url
                     if _cmd == "sessions.create" \
@@ -4222,7 +4269,7 @@ class NetworkFetcher:
                     return body
             except TimeoutError as e:
                 # Ambiguous: the command may already have executed on this
-                # endpoint. Never replay it on the next one (HC-LC-11).
+                # endpoint. Never replay it on the next one.
                 detail = str(e) or e.__class__.__name__
                 logger.warning(
                     f"FlareSolverr: {url} timed out ({detail}); outcome "
@@ -4258,7 +4305,7 @@ class NetworkFetcher:
 
     def _track_solver_finalizer(self, sid: str,
                                 url: str | None) -> None:
-        """(Re)register the HC-LC-10 dropped-fetcher finalizer for *sid*
+        """(Re)register the dropped-fetcher finalizer for *sid*
         (other sids' finalizers are untouched)."""
         self._untrack_solver_finalizer(sid)
         urls = ([url] if url else []) + [u for u in self._solver_urls
@@ -4277,18 +4324,28 @@ class NetworkFetcher:
             with suppress(Exception):
                 self._solver_finalizers.pop(target, None).detach()
 
+    def _park_solver_destroy(self, sid: str, url: str | None) -> None:
+        """Park an unacknowledged destroy without ever overwriting another."""
+        known = {self._solver_pending_destroy[0]} if self._solver_pending_destroy else set()
+        known.update(s for s, _ in self._solver_pending_destroy_extra)
+        if sid in known:
+            return
+        if self._solver_pending_destroy is None:
+            self._solver_pending_destroy = (sid, url)
+        else:
+            self._solver_pending_destroy_extra.append((sid, url))
+
     async def _destroy_solver_session(self, sid: str,
                                       preferred_url: str | None = None) -> bool:
-        """Destroy *sid* on its owning endpoint; verify the reply (HC-LC-07).
+        """Destroy *sid* on its owning endpoint; verify the reply.
 
         Returns True only on an acknowledged (`status == "ok"`) destroy.
         Failures log WARNING with sid + endpoint and return False so the
-        caller can keep the sid for a later retry (HC-LC-08) — best
+        caller can keep the sid for a later retry — best
         effort, but never silent."""
-        # Preferred routing is scoped to THIS sid (RG-11): a concurrent
-        # command for another sid must not inherit this destroy's owner.
-        self._solver_preferred_url = preferred_url
-        self._solver_preferred_sid = sid
+        # Task-local routing is scoped to THIS sid: concurrent destroys for
+        # other sids cannot overwrite each other's owning endpoint.
+        token = _SOLVER_ROUTE.set({"sid": sid, "url": preferred_url})
         try:
             data = await self._solver_cmd(
                 {"cmd": "sessions.destroy", "session": sid},
@@ -4300,8 +4357,7 @@ class NetworkFetcher:
                 "solver host.")
             return False
         finally:
-            self._solver_preferred_url = None
-            self._solver_preferred_sid = None
+            _SOLVER_ROUTE.reset(token)
         if data and data.get("status") == "ok":
             self._untrack_solver_finalizer(sid)
             return True
@@ -4340,18 +4396,19 @@ class NetworkFetcher:
                 return self._solver_session or None
             # A cancelled earlier create left an unestablished sid tracked:
             # destroy it best-effort now instead of overwriting the handle
-            # and stranding that server-side session (HC-LC-09 follow-up).
+            # and stranding that server-side session.
             _prev = self._solver_session
             if _prev:
                 _prev_url = self._solver_session_url
-                if not await self._destroy_solver_session(_prev, _prev_url) \
-                        and self._solver_pending_destroy is None:
-                    self._solver_pending_destroy = (_prev, _prev_url)
-                self._untrack_solver_finalizer(_prev)
-            # HC-LC-05: second-resolution ids collide across processes.
+                if not await self._destroy_solver_session(_prev, _prev_url):
+                    self._park_solver_destroy(_prev, _prev_url)
+                    self._track_solver_finalizer(_prev, _prev_url)
+                else:
+                    self._untrack_solver_finalizer(_prev)
+            # second-resolution ids collide across processes.
             sid = f"hc{int(time.time())}-{os.getpid()}-" \
                 f"{secrets.token_hex(4)}"
-            # HC-LC-09: assign BEFORE the await, so a cancellation during
+            # assign BEFORE the await, so a cancellation during
             # create leaves a tracked sid (destroyable via close/finalizer)
             # instead of a server-side session with no local handle. The
             # established flag keeps concurrent ensures serializing on the
@@ -4374,12 +4431,12 @@ class NetworkFetcher:
                             "this run (challenge solved once).")
             else:
                 # Stateless fallback: every solve pays the full challenge
-                # again, but the fetch still works. HC-LC-06: the ""
+                # again, but the fetch still works. the ""
                 # sentinel is reset to None by close_solver_session, so a
                 # later run/ensure can retry creation. An AMBIGUOUS timeout
                 # may have created the session server-side: keep the sid
                 # as pending-destroy (retried on close / finalizer) instead
-                # of forgetting it (HC-LC-11 follow-up).
+                # of forgetting it.
                 _ambiguous = bool(data and "ambiguous" in str(
                     data.get("message") or ""))
                 self._solver_session = ""
@@ -4387,8 +4444,7 @@ class NetworkFetcher:
                 self._solver_session_established = False
                 if _ambiguous:
                     _amb_url = self._solver_last_tried_url
-                    if self._solver_pending_destroy is None:
-                        self._solver_pending_destroy = (sid, _amb_url)
+                    self._park_solver_destroy(sid, _amb_url)
                     self._track_solver_finalizer(sid, _amb_url)
                 else:
                     self._untrack_solver_finalizer(sid)
@@ -4399,7 +4455,7 @@ class NetworkFetcher:
     async def close_solver_session(self) -> None:
         """Destroy the reused browser session, if one was created.
 
-        HC-LC-04/06/07/08: the pointer swap happens under the create lock
+        the pointer swap happens under the create lock
         (a racing ensure cannot lose its new sid, and an in-flight create
         finishes first); the `""` failed-create sentinel resets to None
         so the next ensure retries; the sid moves to `_pending_destroy`
@@ -4412,6 +4468,9 @@ class NetworkFetcher:
             async with self._solver_create_lock_obj():
                 if self._solver_pending_destroy is not None:
                     sid, url = self._solver_pending_destroy
+                elif self._solver_pending_destroy_extra:
+                    sid, url = self._solver_pending_destroy_extra.pop(0)
+                    self._solver_pending_destroy = (sid, url)
                 elif self._solver_session == "":
                     self._solver_session = None
                     self._solver_session_url = None
@@ -4430,7 +4489,7 @@ class NetworkFetcher:
                     self._solver_pending_destroy = None
                 continue  # drain a coexisting live session / sentinel
             # Keep the pending sid for the next close, and make sure the
-            # dropped-fetcher finalizer knows about it (HC-LC-08/10).
+            # dropped-fetcher finalizer knows about it.
             self._solver_pending_destroy = (sid, url)
             self._track_solver_finalizer(sid, url)
             return
@@ -4440,7 +4499,7 @@ class NetworkFetcher:
             return None, None, '', None
 
         sid = await self._ensure_solver_session()
-        # Capture the owner NOW (HC-LC-03): by rejection time the tracked
+        # Capture the owner NOW: by rejection time the tracked
         # url field may already belong to a newer session.
         _sid_url = self._solver_session_url if sid else None
         logger.info(f"FlareSolverr: Solving challenge{' (session)' if sid else ''}...")
@@ -4476,8 +4535,7 @@ class NetworkFetcher:
                     self._solver_session = None
                     self._solver_session_url = None
                     self._solver_session_established = False
-                if self._solver_pending_destroy is None:
-                    self._solver_pending_destroy = (sid, _sid_url)
+                self._park_solver_destroy(sid, _sid_url)
                 stateless = {k: v for k, v in payload.items() if k != "session"}
                 async with self._solver_request_lock():
                     data = await self._solver_cmd(stateless, timeout)
@@ -4497,7 +4555,7 @@ class NetworkFetcher:
                             or "not found" in message.lower()):
                     logger.warning("FlareSolverr: session rejected; retrying "
                                    "statelessly and dropping the session.")
-                    # HC-LC-02/03: identity-checked clear (a newer session
+                    # identity-checked clear (a newer session
                     # created meanwhile must survive) + one best-effort
                     # destroy of the captured sid BEFORE dropping the
                     # handle, so the server gets its chance to release the
@@ -4508,11 +4566,11 @@ class NetworkFetcher:
                         self._solver_session_url = None
                         self._solver_session_established = False
                     if not await self._destroy_solver_session(
-                            _old_sid, _old_url) \
-                            and self._solver_pending_destroy is None:
+                            _old_sid, _old_url):
                         # Pending coexists with a newer live session; the
-                        # close loop drains both (HC-LC-08 follow-up).
-                        self._solver_pending_destroy = (_old_sid, _old_url)
+                        # close loop drains every parked sid.
+                        self._park_solver_destroy(_old_sid, _old_url)
+                        self._track_solver_finalizer(_old_sid, _old_url)
                     stateless = {k: v for k, v in payload.items() if k != "session"}
                     async with self._solver_request_lock():
                         data = await self._solver_cmd(stateless, timeout)
@@ -4528,7 +4586,7 @@ class NetworkFetcher:
             solution = data.get("solution", {})
             if solution.get("status") == 200:
                 # FlareSolverr reports the post-redirect final URL; refuse
-                # a chain that landed on an internal address (C1).
+                # a chain that landed on an internal address.
                 # Residual risk (documented): hops INSIDE the solver's
                 # browser cannot be pre-validated — only the final URL is
                 # checked here, so a public -> internal -> public chain
@@ -4620,7 +4678,7 @@ class NetworkFetcher:
         logger.info(f"Fetching {url} with strategy: {strategy}")
 
         # SSRF entry gate: refuse non-http(s) / non-public targets before any
-        # strategy or preflight touches them (C1). Unresolvable hosts are
+        # strategy or preflight touches them. Unresolvable hosts are
         # refused too, but classified as fetch failures (FETCH_FAILED), not
         # security refusals — a batch of dead hosts keeps its ledger and
         # exit-1 semantics instead of flattening into an SSRF hard error.
@@ -4663,7 +4721,7 @@ class NetworkFetcher:
             # anti-bot-blocked, we don't wait a full serialized round-trip for
             # curl_cffi to fail too — the first leg that returns content wins.
             # Both legs SSRF-validate independently, so concurrency changes no
-            # security semantics (C1). FlareSolverr stays a serialized terminal.
+            # security semantics. FlareSolverr stays a serialized terminal.
             aio, curl = await asyncio.gather(
                 self._fetch_aiohttp(url), self._fetch_curl_cffi(url))
             text, binary, ctype, status = self._pick_fetch(aio, curl)
@@ -4690,14 +4748,14 @@ class NetworkFetcher:
         raise RuntimeError("FETCH_FAILED")
 
     @staticmethod
-    def _pick_fetch(aio, curl):
+    def _pick_fetch(aio, curl) -> tuple[str | None, bytes | None, str, int | None]:
         """Pick the first leg that produced content, preferring aiohttp on a tie
         (aiohttp's returned status is authoritative for soft-404 detection).
         Tolerates legacy 3-tuples from test doubles by padding status=None."""
         aio = NetworkFetcher._normalize_fetch(aio)
         curl = NetworkFetcher._normalize_fetch(curl)
-        a_text, a_bin, a_ctype, a_status = aio
-        c_text, c_bin, c_ctype, c_status = curl
+        a_text, a_bin, _a_ctype, a_status = aio
+        c_text, c_bin, _c_ctype, c_status = curl
         if (a_text is not None or a_bin is not None) and (
                 c_text is not None or c_bin is not None):
             # PDF integrity beats tie rules: a complete PDF beats a
@@ -4720,7 +4778,7 @@ class NetworkFetcher:
         return curl
 
     async def _try_plugin_fetchers(self, url: str) -> tuple[str | None, bytes | None, str, int | None]:
-        """Try registered plugin fetchers in order (G1).
+        """Try registered plugin fetchers in order.
 
         Returns an all-None tuple when every plugin either raised, returned
         None, or returned an all-None tuple — so the strategy chain can move
@@ -4738,7 +4796,7 @@ class NetworkFetcher:
                 else:
                     # Sync callable: run off-loop (daemon executor) so the
                     # timeout can fire and a hung plugin cannot hang the
-                    # chain — or interpreter exit (AF-06).
+                    # chain — or interpreter exit.
                     out = await asyncio.wait_for(
                         asyncio.get_running_loop().run_in_executor(
                             _PLUGIN_EXECUTOR, fn, url),
@@ -4767,7 +4825,7 @@ class NetworkFetcher:
         return None, None, 'text/html', None
 
 # =============================================================================
-# 5. DOCUMENT PARSERS (Universal)
+# 6. DOCUMENT PARSERS (Universal)
 # =============================================================================
 
 class DocumentParser:
@@ -4781,7 +4839,7 @@ class DocumentParser:
     _RapidOCR: Any = None
     _ocr_engine: Any = None
     _ocr_engine_ready = False
-    # Config gate (wired v0.15.1): parsers.enable_pdf_ocr can switch OCR off
+    # parsers.enable_pdf_ocr gates OCR of scanned PDF pages
     # even when rapidocr is installed (OCR is slow and expensive).
     ocr_enabled = True
     # Plugin parsers keyed by content type (hoardcore.parsers entry points).
@@ -4829,7 +4887,7 @@ class DocumentParser:
             print("Warning: rapidocr_onnxruntime not installed. PDF OCR fallback disabled.", file=sys.stderr)
 
     @classmethod
-    def _get_ocr_engine(cls):
+    def _get_ocr_engine(cls) -> Any | None:
         """Return the shared RapidOCR engine (one instance, lazy) or None."""
         if not RAPIDOCR_AVAILABLE or not cls.ocr_enabled:
             return None
@@ -5068,13 +5126,13 @@ class DocumentParser:
 
     @staticmethod
     async def clean_html(html: str, url: str) -> tuple[str, dict[str, Any]]:
-        """Clean HTML, trafilatura-first with a readability fallback (B8).
+        """Clean HTML, trafilatura-first with a readability fallback.
 
         Trafilatura alone produces quality extraction ~90% of the time and is
         cheaper, so readability is only spawned when trafilatura's yield is
         too small (< 100 chars) instead of always running both in parallel.
         """
-        def _extract_trafilatura():
+        def _extract_trafilatura() -> str:
             return _trafilatura_mod().extract(
                 html,
                 url=url,
@@ -5083,7 +5141,7 @@ class DocumentParser:
                 output_format="markdown"
             ) or ""
 
-        def _extract_readability():
+        def _extract_readability() -> str | None:
             doc = _readability_document()(html)
             return doc.summary()
 
@@ -5165,16 +5223,16 @@ class DocumentParser:
             text = binary.decode('utf-8', errors='ignore')
             return text, {"parser": "binary_as_text"}
         except Exception as e:
-            # Surface the real error instead of a silent generic one (D1).
+            # Surface the real error instead of a silent generic one.
             return "", {"parser": "unknown_binary", "error": f"Cannot parse: {e}"}
 
 # =============================================================================
-# 6. SEMANTIC CHUNKER
+# 7. SEMANTIC CHUNKER
 # =============================================================================
 
 # CJK scripts (Chinese/Japanese/Korean incl. full-width/ideographic punctuation)
 # tokenize much denser than Latin: ~1-1.5 chars per token vs ~4 for English.
-# Used by the chunker so CJK-heavy docs don't get chunks 4x over budget (A14).
+# Used by the chunker so CJK-heavy docs don't get chunks 4x over budget.
 _CJK_RE = re.compile(
     r"[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\u31f0-\u31ff"
     r"\uac00-\ud7af\u3000-\u303f\uff00-\uffef]"
@@ -5194,12 +5252,12 @@ class SemanticChunker:
         self._plugins: dict[str, Any] = {}
 
     def register_plugin(self, name: str, fn: Any) -> None:
-        """Register an entry-point chunker under *name* (G1)."""
+        """Register an entry-point chunker under *name*."""
         self._plugins[name] = fn
 
     @staticmethod
     def _estimate_tokens(text: str) -> int:
-        """CJK-aware token estimate (A14).
+        """CJK-aware token estimate.
 
         English ~= 4 chars/token; CJK scripts average ~1-1.5 chars per token,
         so a naive `len // 4` badly underestimates Chinese/Japanese/Korean
@@ -5220,7 +5278,7 @@ class SemanticChunker:
         Walks the text backwards accumulating tokens (1 per CJK char, 0.25 per
         other char) until the budget is spent, then returns that tail. The
         previous chunk's tail becomes the next chunk's opening so sentences
-        split across the boundary stay laterally searchable/contextual (A13).
+        split across the boundary stay laterally searchable/contextual.
         """
         if overlap_tokens <= 0 or not text:
             return ""
@@ -5243,10 +5301,10 @@ class SemanticChunker:
 
         # Tidy parser-emitted markdown markers (**bold**, *italic*, `code`) out
         # of the canonical text up front, so stored chunks read as clean prose
-        # and match the verifier's normalized form (G1).
+        # and match the verifier's normalized form.
         markdown = _tidy_markdown_text(markdown)
 
-        # Plugin chunker: chunking.strategy = "plugin.<name>" (G1). On any
+        # Plugin chunker: chunking.strategy = "plugin.<name>". On any
         # failure we fall through to the built-in pipeline rather than abort.
         if self.strategy.startswith("plugin."):
             name = self.strategy[len("plugin."):]
@@ -5282,7 +5340,7 @@ class SemanticChunker:
         def get_header_path() -> str:
             return " > ".join([h[1] for h in header_stack])
 
-        def flush_chunk(carry_overlap: bool = False):
+        def flush_chunk(carry_overlap: bool = False) -> None:
             nonlocal current_chunk_lines
             if not current_chunk_lines:
                 return
@@ -5297,7 +5355,7 @@ class SemanticChunker:
                     }
                 ))
             if carry_overlap and self.overlap_tokens > 0:
-                # Sliding-window overlap (A13): the token-capped flush hands
+                # Sliding-window overlap: the token-capped flush hands
                 # its trailing ~overlap_tokens ahead as the next chunk's head,
                 # so a sentence broken at the boundary still begins in-context.
                 tail = SemanticChunker._overlap_tail(text, self.overlap_tokens)
@@ -5337,7 +5395,7 @@ class SemanticChunker:
         return chunks
 
 # =============================================================================
-# 7. CRAWLER (Sitemap & Robots)
+# 8. CRAWLER (Sitemap & Robots)
 # =============================================================================
 
 class CrawlerPlanner:
@@ -5445,34 +5503,51 @@ class CrawlerPlanner:
         return best_allow
 
     @staticmethod
-    def _extract_locs(xml: str) -> list[str]:
+    def _parse_sitemap_xml(xml: str) -> tuple[Any, Any] | None:
+        """Parse server-controlled sitemap XML with a hardened lxml parser.
+
+        Returns (root, etree) or None when the payload is not well-formed XML;
+        callers then fall back to a bounded regex scan.
+        """
+        try:
+            import lxml.etree as _etree
+            # Sitemap XML is server-controlled input: never resolve entities
+            # or touch the network while parsing.
+            _parser = _etree.XMLParser(resolve_entities=False,
+                                       no_network=True, recover=False)
+            return _etree.fromstring(xml.encode("utf-8"), parser=_parser), _etree
+        except Exception:
+            return None
+
+    @classmethod
+    def _extract_locs(cls, xml: str) -> list[str]:
         """Extract <loc> URLs from sitemap XML.
 
         Namespace-aware via lxml (a guaranteed dependency); falls back to a
         regex scan if the payload cannot be parsed as XML.
         """
-        try:
-            import lxml.etree as _etree
-            # Hardened parser: sitemap XML is server-controlled input —
-            # never resolve entities or touch the network while parsing.
-            _parser = _etree.XMLParser(resolve_entities=False,
-                                       no_network=True, recover=False)
-            root = _etree.fromstring(xml.encode("utf-8"), parser=_parser)
-            locs: list[str] = []
-            for el in root.iter():
-                if el.text and el.text.strip() and _etree.QName(el).localname == "loc":
-                    locs.append(el.text.strip())
-        except Exception:
-            locs = [
-                loc.strip()
-                for loc in re.findall(
-                    r"<loc[^>]*>\s*(.*?)\s*</loc>", xml, re.IGNORECASE | re.DOTALL
-                )
-            ]
-        return locs
+        parsed = cls._parse_sitemap_xml(xml)
+        if parsed is not None:
+            root, etree = parsed
+            # Fall through to the regex scan if iteration hits an exotic node.
+            with suppress(Exception):
+                locs: list[str] = []
+                for el in root.iter():
+                    # Comments/PIs have callable tags: skip non-element nodes.
+                    if not isinstance(el.tag, str):
+                        continue
+                    if el.text and el.text.strip() and etree.QName(el).localname == "loc":
+                        locs.append(el.text.strip())
+                return locs
+        return [
+            loc.strip()
+            for loc in re.findall(
+                r"<loc[^>]*>\s*(.*?)\s*</loc>", xml, re.IGNORECASE | re.DOTALL
+            )
+        ]
 
-    @staticmethod
-    def _is_sitemap_index(xml: str) -> bool:
+    @classmethod
+    def _is_sitemap_index(cls, xml: str) -> bool:
         """True when a sitemap payload is an *index* (a list of sitemaps) rather
         than a URL set.
 
@@ -5485,16 +5560,11 @@ class CrawlerPlanner:
         on the root element name, not on child extensions, so it also works for
         indexes whose children are extensionless URLs.
         """
-        try:
-            import lxml.etree as _etree
-            # Hardened parser: sitemap XML is server-controlled input —
-            # never resolve entities or touch the network while parsing.
-            _parser = _etree.XMLParser(resolve_entities=False,
-                                       no_network=True, recover=False)
-            root = _etree.fromstring(xml.encode("utf-8"), parser=_parser)
-            return _etree.QName(root).localname.lower() == "sitemapindex"
-        except Exception:
-            return bool(re.search(r"<sitemapindex[\s>]", xml, re.IGNORECASE))
+        parsed = cls._parse_sitemap_xml(xml)
+        if parsed is not None:
+            root, etree = parsed
+            return etree.QName(root).localname.lower() == "sitemapindex"
+        return bool(re.search(r"<sitemapindex[\s>]", xml, re.IGNORECASE))
 
     async def parse_sitemap(self, sitemap_url: str) -> list[str]:
         """Parse sitemap XML and extract URLs, recursing into sitemap indexes.
@@ -5675,11 +5745,13 @@ class CrawlerPlanner:
         return list(dict.fromkeys(all_urls))
 
 # =============================================================================
-# 8. WEB DISCOVERY (feed the crawler from a live search query)
+# 9. WEB DISCOVERY (feed the crawler from a live search query)
 # =============================================================================
 
 @dataclass
 class SearchResult:
+    """One ranked discovery hit with its source URL and snippet."""
+
     title: str
     url: str
 
@@ -5725,10 +5797,9 @@ class WebSearchProvider:
     async def _fetch_with_backoff(self, url: str, strategy: str) -> str | None:
         """Fetch a search page, retrying transient failures with backoff.
 
-        A detected challenge page raises SEARCH_BLOCKED, which is re-raised
-        immediately — it used to be swallowed by the generic handler and
-        retried against the same blocked provider (an IP block won't heal in
-        1.5s), leaving the documented no-retry contract unreachable.
+        A detected challenge page raises SEARCH_BLOCKED immediately: an IP
+        block cannot heal within the backoff window, so the caller escalates
+        (or falls through to the next provider) without retrying.
         """
         last_exc: Exception | None = None
         for attempt in range(self.max_retries + 1):
@@ -5737,24 +5808,13 @@ class WebSearchProvider:
                 text = data[0] if data else None
                 if text:
                     if self._looks_like_challenge(text):
-                        # Hard block: retrying identical requests against the
-                        # same blocked IP/provider cannot succeed — escalate
-                        # (or fall through to the next provider) immediately.
+                        # Hard block: escalate immediately (never retry).
                         raise RuntimeError("SEARCH_BLOCKED")
                     return text
                 raise RuntimeError("empty search response")
-            except RuntimeError as e:
-                if str(e) == "SEARCH_BLOCKED":
-                    raise
-                last_exc = e
-                if attempt < self.max_retries:
-                    delay = self.backoff_base * (2 ** attempt)
-                    logger.warning(
-                        f"Discovery attempt {attempt + 1}/{self.max_retries + 1} "
-                        f"failed ({e}); retrying in {delay:.1f}s"
-                    )
-                    await asyncio.sleep(delay)
             except Exception as e:  # transient: rate-limit, 5xx, timeout
+                if isinstance(e, RuntimeError) and str(e) == "SEARCH_BLOCKED":
+                    raise
                 last_exc = e
                 if attempt < self.max_retries:
                     delay = self.backoff_base * (2 ** attempt)
@@ -5861,8 +5921,8 @@ class WebSearchProvider:
         # hanging or flooding provider cannot stall/starve discovery.
         _ptimeout = getattr(self.fetcher, "_timeout", None) or 30
 
-        def _materialize(_res):
-            # Bounded materialization (AF-05): islice stops after
+        def _materialize(_res) -> list[Any]:
+            # Bounded materialization: islice stops after
             # max_results items, so a lazy/infinite iterable cannot hang
             # discovery past the timeout that wraps this call.
             return [
@@ -5907,12 +5967,12 @@ class WebSearchProvider:
 
 
 # =============================================================================
-# 8.5 EVENT BUS & PLUGIN SYSTEM
+# 10. EVENT BUS & PLUGIN SYSTEM
 # =============================================================================
 
 
 class EventBus:
-    """Tiny publish/subscribe bus for lifecycle hooks (G2).
+    """Tiny publish/subscribe bus for lifecycle hooks.
 
     Handlers are best-effort: an exception in one never propagates into the
     ingest/search path that triggered it. Emitted events today:
@@ -5925,7 +5985,7 @@ class EventBus:
     def __init__(self) -> None:
         self._handlers: dict[str, list[Any]] = {}
 
-    def on(self, event: str, handler: Any | None = None):
+    def on(self, event: str, handler: Any | None = None) -> Any:
         """Register *handler* for *event*; also usable as a decorator:
         ``@bus.on('document.ingested')``."""
         if handler is None:
@@ -5945,7 +6005,7 @@ class EventBus:
 
 
 class PluginManager:
-    """Discovers third-party plugins via importlib.metadata entry points (G1).
+    """Discovers third-party plugins via importlib.metadata entry points.
 
     One group per extension point, following packaging's "Creating and
     discovering plugins" model (the same architecture virtualenv uses):
@@ -6015,7 +6075,7 @@ class PluginManager:
 
 
 # =============================================================================
-# 9. MAIN ORCHESTRATOR
+# 11. MAIN ORCHESTRATOR
 # =============================================================================
 
 # Local ingestion (--action local): the only file types read from
@@ -6072,7 +6132,7 @@ class HoardCore:
         self.vault_name = self.vault.vault_name
         self.fetcher = NetworkFetcher(self.config)
         self.parser = DocumentParser()
-        # Wire parsers.enable_pdf_ocr into the parser class (wired v0.15.1).
+        # parsers.enable_pdf_ocr gates OCR of scanned PDF pages.
         DocumentParser.ocr_enabled = bool(
             self.config.get('parsers.enable_pdf_ocr', True))
         self.chunker = SemanticChunker(self.config)
@@ -6090,7 +6150,7 @@ class HoardCore:
               flush=True)
 
     def _register_plugins(self) -> None:
-        """Wire discovered entry-point plugins into the pipeline (G1).
+        """Wire discovered entry-point plugins into the pipeline.
 
         - parsers   -> DocumentParser keyed by content type
         - chunkers  -> SemanticChunker, selectable via chunking.strategy
@@ -6200,8 +6260,7 @@ class HoardCore:
         ext = os.path.splitext(abs_path)[1].lower()
         if ext not in _LOCAL_EXTENSIONS:
             return [], {"error": f"LOCAL_UNSUPPORTED_EXT: {relpath!r}"}
-        # parsers.enable_pdf/docx/epub gates apply to local ingestion too
-        # (wired v0.15.1).
+        # parsers.enable_pdf/docx/epub gates apply to local ingestion too.
         ext_kind = {'.pdf': 'pdf', '.docx': 'docx', '.epub': 'epub'}.get(ext)
         if ext_kind and not self._parser_enabled(ext_kind):
             return [], {"error": f"LOCAL_PARSER_DISABLED: {relpath!r} "
@@ -6650,7 +6709,7 @@ class HoardCore:
         # max_per_source keeps recall source-diverse (DeepResearch wants breadth,
         # not one rich page crowding out the rest); 0 disables it.
         max_per_source = int(self.config.get('research.max_per_source', 2) or 0)
-        # research.filter_low is a REAL toggle (wired v0.15.1): when false,
+        # research.filter_low gates low-confidence hits at EMIT: when false,
         # low-confidence hits are retained exactly as --keep-low does.
         apply_filter_low = bool(self.config.get('research.filter_low', True))
         raw_memory: list[Chunk] = self._search_across_vaults(
@@ -6762,7 +6821,115 @@ class HoardCore:
         re.IGNORECASE,
     )
     _TENSION_STOP = frozenset(
-        ["the", "and", "for", "that", "with", "this", "from", "are", "was", "were", "have", "has", "had", "not", "but", "all", "between", "across", "about", "into", "over", "under", "their", "there", "these", "those", "been", "being", "which", "where", "while", "than", "then", "when", "more", "most", "less", "least", "only", "same", "other", "such", "also", "very", "much", "many", "some", "each", "every", "both", "several", "using", "used", "uses", "based", "given", "shows", "show", "shown", "reported", "report", "according", "results", "result", "study", "studies", "paper", "papers", "source", "sources", "data", "value", "values", "level", "levels", "rate", "rates", "cost", "costs", "year", "years", "time", "times", "high", "low", "new", "old", "first", "second", "third", "however", "therefore", "thus", "hence", "since", "despite", "although", "though", "because", "within", "without", "during", "after", "before", "against", "among", "across"]
+        [
+            "the",
+            "and",
+            "for",
+            "that",
+            "with",
+            "this",
+            "from",
+            "are",
+            "was",
+            "were",
+            "have",
+            "has",
+            "had",
+            "not",
+            "but",
+            "all",
+            "between",
+            "across",
+            "about",
+            "into",
+            "over",
+            "under",
+            "their",
+            "there",
+            "these",
+            "those",
+            "been",
+            "being",
+            "which",
+            "where",
+            "while",
+            "than",
+            "then",
+            "when",
+            "more",
+            "most",
+            "less",
+            "least",
+            "only",
+            "same",
+            "other",
+            "such",
+            "also",
+            "very",
+            "much",
+            "many",
+            "some",
+            "each",
+            "every",
+            "both",
+            "several",
+            "using",
+            "used",
+            "uses",
+            "based",
+            "given",
+            "shows",
+            "show",
+            "shown",
+            "reported",
+            "report",
+            "according",
+            "results",
+            "result",
+            "study",
+            "studies",
+            "paper",
+            "papers",
+            "source",
+            "sources",
+            "data",
+            "value",
+            "values",
+            "level",
+            "levels",
+            "rate",
+            "rates",
+            "cost",
+            "costs",
+            "year",
+            "years",
+            "time",
+            "times",
+            "high",
+            "low",
+            "new",
+            "old",
+            "first",
+            "second",
+            "third",
+            "however",
+            "therefore",
+            "thus",
+            "hence",
+            "since",
+            "despite",
+            "although",
+            "though",
+            "because",
+            "within",
+            "without",
+            "during",
+            "after",
+            "before",
+            "against",
+            "among",
+            "across"
+        ]
     )
 
     @staticmethod
@@ -6854,9 +7021,13 @@ class HoardCore:
         if not anchors or not chunks:
             stats["kept"] = len(chunks)
             return list(chunks), stats
-        min_anchors = max(1, int(self.config.get('solve.topic_anchor_min', 1) or 1))
-        min_entities = max(0, int(self.config.get('solve.entity_anchor_min', 1) or 1))
-        min_overlap = max(0, int(self.config.get('solve.front_overlap_min', 1) or 1))
+        def _min_count(key: str, default: int) -> int:
+            value = self.config.get(key, default)
+            return default if value is None else int(value)
+
+        min_anchors = max(1, _min_count('solve.topic_anchor_min', 1))
+        min_entities = max(0, _min_count('solve.entity_anchor_min', 1))
+        min_overlap = max(0, _min_count('solve.front_overlap_min', 1))
         entities = entity_anchors or set()
         front_tokens = (self._distinctive_tokens(front_query)
                         | frozenset(anchors) | frozenset(entities))
@@ -7920,10 +8091,15 @@ class HoardCore:
         """Verify a claim against a single VaultManager (the shared per-vault
         logic behind `verify_claim`'s cross-vault fold)."""
         needle = normalize_claim(claim)
-        with vault._db() as (_conn, cursor):
+        with vault._db() as (conn, cursor):
+            # Normalization-equivalent candidate probe (used only if the fast
+            # LIKE/FTS shortlists miss): lets SQLite shortlist rows whose
+            # NFKC/quote/dash-folded text equals the claim, without widening
+            # the common-case scan. `normalize_claim` remains the verdict.
+            conn.create_function("hc_norm", 1, normalize_claim)
             # Slide a 60-char window across the needle so a claim whose
             # *distinctive* portion is not its first 60 chars still matches
-            # verbatim (A1). Windows OVERLAP (step = window/2) so a distinctive
+            # verbatim. Windows OVERLAP (step = window/2) so a distinctive
             # phrase straddling a boundary is never missed. Fragments are used
             # ONLY to shortlist candidates; the authoritative check below tests
             # the full needle against every shortlisted row exactly once
@@ -7959,54 +8135,58 @@ class HoardCore:
             for fragment in fragments:
                 if not fragment.strip():
                     continue
-                # Escape LIKE wildcards in the fragment itself before widening.
-                like_fragment = fragment.replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
-                # Widen whitespace runs AND the typographic equivalences to %:
-                # stored text may use an en-dash where the claim has a hyphen,
-                # curly quotes where the claim has straight ones, etc. The
-                # Python confirm below is authoritative, so over-widening here
-                # only costs a few extra candidate rows, never a wrong verdict.
-                #
-                # The class must carry the ASCII fold TARGETS (" and '), not just
-                # the Unicode sources: `normalize_claim` has already folded the
-                # needle's curly quotes to straight ones, and this LIKE runs
-                # against the RAW stored text, which still holds the curly form.
-                like_fragment = re.sub("[" + re.escape("\u0020\t\n\r\f\v-`'\u0022*"
-                                                     "\u2010\u2011\u2012\u2013\u2014\u2015\u2212"
-                                                     "\u2018\u2019\u201a\u201b\u201c\u201d\u201e\u201f") + "]+", "%", like_fragment)
-                # Candidate fetch: the v0.16.7 widened-LIKE scan UNION an
-                # indexed FTS OR-probe. Neither source narrows the candidate
-                # set below soundness:
-                #  * the OR-probe is a candidate SUPERSET — a row containing
-                #    the fragment verbatim carries every one of the fragment's
-                #    FTS tokens, so it always matches the any-token MATCH. No
-                #    LIMIT is applied (truncating candidates could deny a real
-                #    match and corrupt the provenance verdict).
-                #  * the LIKE scan keeps v0.16.7's typical-case speed (few
-                #    widened rows for a real quote) and is the only source for
-                #    punctuation-only fragments, where FTS has no tokens.
-                # Why the OR-probe exists: SQLite's lower()/LIKE fold ASCII
-                # only, so a verbatim row whose text differs from the claim by
-                # NON-ASCII case ("Red Eléctrica" vs "red eléctrica", Cyrillic,
-                # Greek) was never a candidate and was denied — the FTS
-                # unicode61 tokenizer folds case for every script, closing
-                # that hole (proven live on Spanish grid-operator sources).
-                # The Python `normalize_claim` comparison below remains the
-                # single authority for every verdict; each candidate is
-                # normalized exactly ONCE (deduped by rowid) instead of once
-                # per window.
-                cursor.execute(
-                    "SELECT rowid, text FROM chunks_fts "
-                    "WHERE lower(text) LIKE ? ESCAPE '\\'",
-                    (f"%{like_fragment}%",)
-                )
-                for rid, raw in cursor:
+                # Candidate fetch: widened-LIKE scan UNION an indexed FTS
+                # OR-probe. Neither source narrows the candidate set below
+                # soundness: the OR-probe is a candidate SUPERSET (every
+                # verbatim row carries all of the fragment's FTS tokens), and
+                # the LIKE scan covers punctuation-only fragments. The Python
+                # `normalize_claim` comparison below is the sole authority.
+                shortlisted = False
+                for variant in _width_like_fragments(fragment):
+                    # Escape LIKE wildcards before widening typography to %;
+                    # the fold class carries ASCII quote/dash TARGETS because
+                    # LIKE runs against RAW stored text.
+                    like_fragment = variant.replace("\\", "\\\\").replace(
+                        "%", r"\%").replace("_", r"\_")
+                    like_fragment = re.sub(
+                        "[" + re.escape("\u0020\t\n\r\f\v-`'\u0022*"
+                                        "\u2010\u2011\u2012\u2013\u2014\u2015\u2212"
+                                        "\u2018\u2019\u201a\u201b\u201c\u201d\u201e\u201f") + "]+",
+                        "%", like_fragment)
+                    cursor.execute(
+                        "SELECT rowid, text FROM chunks_fts "
+                        "WHERE lower(text) LIKE ? ESCAPE '\\'",
+                        (f"%{like_fragment}%",)
+                    )
+                    for rid, raw in cursor:
+                        shortlisted = True
+                        if rid in seen_rids:
+                            continue
+                        seen_rids.add(rid)
+                        if needle in normalize_claim(raw):
+                            return "verified"
+                for rid, raw in _probe(vault._fts_query(fragment, op="OR")):
+                    shortlisted = True
                     if rid in seen_rids:
                         continue
                     seen_rids.add(rid)
                     if needle in normalize_claim(raw):
                         return "verified"
-                for rid, raw in _probe(vault._fts_query(fragment, op="OR")):
+                if shortlisted:
+                    continue
+                # Completeness fallback: only when both fast probes shortlisted
+                # zero rows (e.g. NFKC/quote/markdown variants no LIKE or
+                # unicode61 token can reach), shortlist on the exact same
+                # normalization the verdict uses. Typical denials already
+                # shortlist rows here and never pay for the UDF scan.
+                esc = (fragment.replace("\\", "\\\\")
+                       .replace("%", r"\%").replace("_", r"\_"))
+                cursor.execute(
+                    "SELECT rowid, text FROM chunks_fts "
+                    "WHERE hc_norm(text) LIKE ? ESCAPE '\\'",
+                    (f"%{esc}%",)
+                )
+                for rid, raw in cursor:
                     if rid in seen_rids:
                         continue
                     seen_rids.add(rid)
@@ -8355,8 +8535,13 @@ class HoardCore:
                 continue
             is_table = unit_text.lstrip().startswith("|")
             is_bullet = bool(re.match(r"^\s*(?:[-*+]|\d+[.)])\s+", unit_text))
+            # Mask backticked spans with equal-length spaces so offsets stay in
+            # raw `unit_text` coordinates: stripping backticks shifts every
+            # later offset and hides an earlier [E]/[H] analysis marker.
+            masked_tags = re.sub(r"`[^`]*`",
+                                 lambda m: " " * len(m.group(0)), unit_text)
             raw_tags = list(re.finditer(
-                r"\[(V)(?:#(\d+))?\](?!\()", unit_text.replace("`", "")))
+                r"\[(V)(?:#(\d+))?\](?!\()", masked_tags))
             if not raw_tags:
                 continue
             if self._unclosed_quotes(unit_text):
@@ -8555,7 +8740,7 @@ class HoardCore:
         return HoardCore._claim_text_from_line(cleaned0)
 
     def _parser_enabled(self, kind: str) -> bool:
-        """Config gate for binary parsers (wired v0.15.1): parsers.enable_pdf/
+        """Config gate for binary parsers: parsers.enable_pdf/
         docx/epub can refuse heavy formats even when their libraries exist."""
         return bool(self.config.get(f'parsers.enable_{kind}', True))
 
@@ -8613,12 +8798,11 @@ class HoardCore:
                 binary = _sniff_data
                 text = None
 
-        # Save binary if applicable
+        # Binary persistence is deferred until every refusal gate below has
+        # passed, so refused responses never leave orphaned files on disk.
         binary_path = None
-        if binary and self.save_binary and content_type not in ['text/html', 'text/plain']:
-            binary_path = self.vault.save_binary(url, content_type, binary)
 
-        # parsers.enable_pdf/docx/epub gates (wired v0.15.1): a disabled
+        # parsers.enable_pdf/docx/epub gates: a disabled
         # parser turns the document into junk instead of parsing it anyway.
         kind = {'application/pdf': 'pdf',
                 'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx',
@@ -8679,7 +8863,6 @@ class HoardCore:
                 getattr(self.fetcher, "_max_body_bytes", 20_000_000))
             parser_meta.update(bin_meta)
             parser_meta['source_type'] = 'binary'
-            parser_meta['binary_path'] = binary_path
 
         if not markdown:
             markdown = "[No extractable content found]"
@@ -8714,6 +8897,12 @@ class HoardCore:
                     "parser": parser_meta.get('parser', 'unknown')
                 }
             )], {**parser_meta, "junk": True, "junk_reason": junk_reason}
+
+        # Persist the binary only for accepted content, after status,
+        # truncated-PDF and junk refusal gates have all passed.
+        if binary and self.save_binary and content_type not in ['text/html', 'text/plain']:
+            binary_path = self.vault.save_binary(url, content_type, binary)
+            parser_meta['binary_path'] = binary_path
 
         # Chunk
         chunks = await self.chunker.chunk(markdown, url, parser_meta)
@@ -8826,8 +9015,8 @@ class HoardCore:
         """Scrape a single URL."""
         chunks, meta = await self._process_document(url, strategy, force_refresh)
         # Per-URL ingest report, same shape _ingest_many publishes: the CLI
-        # exit gate keys on last_ingest_report, and a single scrape that
-        # never set it used to exit 0 even on total fetch failure.
+        # exit gate keys on last_ingest_report, so a failed single scrape
+        # never exits 0.
         if meta.get('cached'):
             entry: dict[str, Any] = {"status": "cached", "chunks": None}
         elif meta.get('junk'):
@@ -9293,9 +9482,7 @@ class HoardCore:
                     _neg.add(_u)
         return summary + ingested
 
-# =============================================================================
-# 9. CLI ENTRYPOINT
-# =============================================================================
+
 
 def _summarize_ingest_ledger(ledger: dict[str, dict[str, Any]]) -> dict[str, int]:
     """Count statuses across a per-URL ingest ledger."""
@@ -9306,6 +9493,12 @@ def _summarize_ingest_ledger(ledger: dict[str, dict[str, Any]]) -> dict[str, int
             summary[st] += 1
     return summary
 
+
+# =============================================================================
+# 12. CLI ENTRYPOINT
+# =============================================================================
+
+# --- Python API (module-level helpers) ---
 
 OUTPUT_BRIEF_KEYS = ("ARTIFACT", "AUDIENCE", "DECISION", "FORMAT", "GATES")
 OUTPUT_BRIEF_ALIASES = {"TYPE": "ARTIFACT", "OUTPUT": "ARTIFACT", "FOR": "AUDIENCE"}
@@ -9369,11 +9562,11 @@ _EXAMPLES = (
     "\nCommon commands (new short form; the legacy form below still works):\n"
     "  hoardcore stats                      # vault summary\n"
     "  hoardcore search 'NLP datasets'      # search the vault\n"
-    "  hoardcore research 'how does X work' # deep-research loop\n"
+    "  hoardcore research 'how does X work' # one DISCOVER→INGEST→RECALL→EMIT pass\n"
     "  hoardcore verify 'a verbatim claim'  # fact-check against the vault\n"
     "  hoardcore check                      # vault integrity\n"
     "  hoardcore scrape https://example.com # fetch one page\n"
-    "\nExamples (legacy form, still fully supported):\n"
+    "\nExamples (supported `_ --action` form, alongside URL --action):\n"
     "  python hoardcore.py https://example.com --action scrape\n"
     "  python hoardcore.py https://docs.python.org --action crawl --strategy aggressive\n"
     "  python hoardcore.py https://arxiv.org/abs/2110.12345.pdf --action scrape\n"
@@ -9403,7 +9596,7 @@ _QUICKSTART = (
     "  hoardcore stats                      # is the vault alive?\n"
     "  hoardcore scrape https://example.com # fetch one page into the vault\n"
     "  hoardcore search 'your query'        # find what you stored\n"
-    "  hoardcore research 'your question'   # full discover -> ingest -> verify loop\n"
+    "  hoardcore research 'your question'   # one DISCOVER→INGEST→RECALL→EMIT pass\n"
     "  hoardcore verify 'a claim'           # fact-check a sentence against the vault\n"
     "\n"
     "Run 'hoardcore --help' for all actions and flags.\n"
@@ -9502,7 +9695,7 @@ _ACTION_HELP: dict[str, tuple[str, str, list[str], str]] = {
               "0 clean · 1 partial · 2 unverified/unmapped/zero claims"),
     "lint": ("Static pre-audit authoring checks (no vault queries).",
              "--artifact",
-             ["--artifact", "--strict", "--json"],
+             ["--artifact", "--strict", "--json", "--config"],
              "0 clean · 1 strict warnings · 2 errors/usage"),
     "prune": ("Detect and optionally delete transport-error ghost sources "
               "(primary vault only).",
@@ -9519,13 +9712,6 @@ _ACTION_HELP: dict[str, tuple[str, str, list[str], str]] = {
                ["--out", "--vault", "--config"],
                "0"),
 }
-
-_HELP_VALUED = {"--claim", "--claim-file", "--claim-list", "--query",
-                "--artifact", "--out", "--vault", "--config", "--fronts",
-                "--urls", "--action", "--strategy", "--mode", "--limit",
-                "--recall", "--discover", "--passes", "--preview-chars",
-                "--log-level"}
-
 
 def _action_help_text(action: str | None) -> str:
     """Per-action help (interception layer over the one flat parser):
@@ -9571,6 +9757,26 @@ def _cli_fail(args: argparse.Namespace, message: str,
     raise _CliExit(2)
 
 
+def _verdict_exit(verdict: str) -> int:
+    """CI exit code for a single verify verdict."""
+    return 0 if verdict == "verified" else (1 if verdict == "partial" else 2)
+
+
+def _tally_exit(tally: dict[str, int]) -> int:
+    """CI exit code for a batch verify: worst verdict wins."""
+    return 2 if tally["unverified"] else (1 if tally["partial"] else 0)
+
+
+def _lint_exit(counts: dict[str, int], strict: bool) -> int:
+    """CI exit code for lint: errors are 2, strict warnings are 1."""
+    return 2 if counts.get("error") else (1 if strict and counts.get("warning") else 0)
+
+
+def _audit_exit(counts: dict[str, int], bad_map: bool) -> int:
+    """CI exit code for audit: citation-mapping failures are hard errors."""
+    return 2 if (counts["unverified"] or bad_map) else (1 if counts["partial"] else 0)
+
+
 def _usage_error(message: str, example: str, json_mode: bool = False,
                  action_name: str | None = None) -> NoReturn:
     """One consistent, actionable usage error (exit 2, no traceback).
@@ -9587,32 +9793,57 @@ def _usage_error(message: str, example: str, json_mode: bool = False,
     raise _CliExit(2)
 
 
+_VALUED_FLAGS: set[str] | None = None
+
+
+def _parser_valued_flags() -> set[str]:
+    """Derive all value-taking CLI options from the parser (single source)."""
+    global _VALUED_FLAGS
+    if _VALUED_FLAGS is None:
+        valued: set[str] = set()
+        for act in _build_parser()._actions:
+            if act.option_strings and act.nargs != 0 \
+                    and not isinstance(act, argparse.BooleanOptionalAction):
+                valued.update(act.option_strings)
+        _VALUED_FLAGS = valued
+    return _VALUED_FLAGS
+
+
+def _first_positional_index(tokens: list[str], valued_flags: set[str]) -> int | None:
+    """Index of the first positional token, skipping flags and their values."""
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in valued_flags:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        return i
+    return None
+
+
 def _normalize_argv(argv: list[str]) -> list[str]:
     """Translate friendly action-first commands into the legacy parser shape.
 
     `hoardcore stats` -> `hoardcore _ --action stats`; `hoardcore search q`
-    -> `hoardcore _ --action search --query q`. Legacy invocations (URL first,
+    -> `hoardcore _ --action search --query q`. Supported legacy invocations (URL first,
     `_` placeholder, or `--action` anywhere) pass through untouched, so every
     existing script and the agent contract in skill.md keep working.
     """
     if not argv:
         return []
-    # Flag-first globals (`hoardcore --json stats`): if every token before
-    # the action token is a flag (or a valued flag's value), move the
-    # action first so the friendly translation below handles it.
-    _valued_globals = {"--log-level", "--vault", "--config", "--strategy",
-                       "--mode", "--limit", "--recall", "--discover",
-                       "--passes", "--preview-chars", "--action", "--query",
-                       "--claim", "--claim-file", "--claim-list", "--out",
-                       "--fronts", "--path", "--urls", "--artifact",
-                       "--skill-section"}
+    # Flag-first globals (`hoardcore --json stats`, `--vault x search q`):
+    # recognize every parser-valued flag before locating the action token.
+    valued_flags = _parser_valued_flags()
     _expect_value = False
     _action_at: int | None = None
     for _i, _tok in enumerate(argv):
         if _expect_value:
             _expect_value = False
             continue
-        if _tok in _valued_globals:
+        if _tok in valued_flags:
             _expect_value = True
             continue
         if _tok.startswith("-"):
@@ -9644,24 +9875,43 @@ def _normalize_argv(argv: list[str]) -> list[str]:
     rest = list(argv[1:])
     if action in ("scrape", "crawl"):
         # An optional URL may follow the command; flags may come first.
-        if rest and not rest[0].startswith("-"):
-            return [rest.pop(0), "--action", action, *rest]
+        url_pos = _first_positional_index(rest, valued_flags)
+        if url_pos is not None:
+            return [rest.pop(url_pos), "--action", action, *rest]
         return ["_", "--action", action, *rest]
+    value_pos = _first_positional_index(rest, valued_flags)
     if action in _ACTION_NO_VALUE:
-        if rest and not rest[0].startswith("-"):
+        if value_pos is not None:
             _usage_error(
                 f"action {action!r} takes no positional argument "
-                f"{rest[0]!r}",
+                f"{rest[value_pos]!r}",
                 _ACTION_EXAMPLE.get(action, "hoardcore --help"),
                 json_mode="--json" in argv, action_name=action)
         return ["_", "--action", action, *rest]
+    # Collect the action's positional value even when flags precede or
+    # interleave with it (`--json search "q"`, `search --vault v "q"`).
     value: list[str] = []
-    while rest and not rest[0].startswith("-"):
-        value.append(rest.pop(0))
+    tail: list[str] = []
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok in valued_flags:
+            tail.extend(rest[i:i + 2])
+            i += 2
+            continue
+        if tok.startswith("-"):
+            tail.append(tok)
+            i += 1
+            continue
+        value.append(tok)
+        i += 1
+        while i < len(rest) and not rest[i].startswith("-"):
+            value.append(rest[i])
+            i += 1
     out = ["_", "--action", action]
     if value:
         out += [_ACTION_VALUE_FLAG[action], " ".join(value)]
-    return out + rest
+    return out + tail
 
 
 def _slice_skill_text(text: str, names: list[str]) -> tuple[str | None, str | None]:
@@ -9712,7 +9962,7 @@ def _slice_skill_text(text: str, names: list[str]) -> tuple[str | None, str | No
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    """Argument parser for the hoardcore CLI (D3): typed, --help, no silent
+    """Argument parser for the hoardcore CLI: typed, --help, no silent
     typo tolerance. `url` is positional so legacy `hoardcore.py <URL>` calls,
     and the `_` placeholder for vault-only actions, keep working verbatim."""
     parser = argparse.ArgumentParser(
@@ -9721,7 +9971,7 @@ def _build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=_EXAMPLES,
         # Reject prefix abbreviations so a typo like `--recal` fails loudly
-        # instead of silently matching --recall (D3).
+        # instead of silently matching --recall.
         allow_abbrev=False,
     )
     parser.add_argument(
@@ -9768,21 +10018,20 @@ def _build_parser() -> argparse.ArgumentParser:
              "phrase so the claim can be reworded to the source's own words.",
     )
     parser.add_argument("--discover", type=int, default=None,
-                        help="Results to discover+ingest for research.")
+                        help="Sources to discover+ingest for research (0 = recall-only); sources per front for solve.")
     parser.add_argument("--recall", type=int, default=6,
-                        help="Chunks to recall for research.")
+                        help="Chunks to recall for research/solve; candidate depth for verify --hint.")
     parser.add_argument("--out", default=None, dest="out_path",
                         help="Artifact output path for research; with --action "
                              "export, the JSONL file to write (default: stdout).")
     parser.add_argument(
         "--json", action="store_true",
-        help="Print machine-readable JSON instead of human output; the JSON "
-             "document is the only thing on stdout (progress goes to stderr). "
-             "Supported by every action: search/scrape/crawl/ingest/discover "
-             "(chunk list + ingest ledger), stats, verify (verdict/tally), "
-             "audit (full report), lint (report), check (ok flag), research "
-             "(written path), solve (siege report), prune (per-URL entries), "
-             "local (entries/results), export (JSONL). Exit codes unchanged.",
+        help="Print machine-readable JSON instead of human output: one JSON "
+             "document on stdout for JSON actions (search/scrape/crawl/ingest/"
+             "discover, stats, verify, audit, lint, check, research, solve, "
+             "prune, local); export streams JSONL by default. Error paths "
+             "also emit one JSON error document; progress goes to stderr. "
+             "Exit codes unchanged.",
     )
     parser.add_argument("--print-skill", action="store_true",
                         help="Print the agent operating manual (skill.md) "
@@ -9794,7 +10043,7 @@ def _build_parser() -> argparse.ArgumentParser:
                              "repeatable). Frontmatter and Expected "
                              "Behaviors are always included.")
     parser.add_argument("--force", action="store_true",
-                        help="Bypass the cache and re-fetch.")
+                        help="Bypass the cache, re-fetch, and bypass local content-hash freshness.")
     parser.add_argument("--path", default=None, dest="local_path",
                         help="With --action local: relative path (file or "
                              "directory) inside storage.local_dir to process; "
@@ -9803,7 +10052,7 @@ def _build_parser() -> argparse.ArgumentParser:
                         help="With --action local: list supported files under "
                              "--path without ingesting them.")
     parser.add_argument("--urls", default=None,
-                        help="Comma/space-separated URL list for scrape/crawl/ingest.")
+                        help="Comma/space-separated URL list for scrape/crawl/ingest/prune.")
     parser.add_argument("--limit", type=int, default=0,
                         help="Top results to ingest for discover; max chunks "
                              "for search. 0 = use the configured default "
@@ -9821,9 +10070,10 @@ def _build_parser() -> argparse.ArgumentParser:
                              "relative storage paths resolve against its "
                              "directory.")
     parser.add_argument("--migrate", action="store_true",
-                        help="With --action check: rebuild vault at 16 KB pages.")
+                        help="With --action check: rebuild vault at configured storage.page_size.")
     parser.add_argument("--mode", choices=["fast", "hybrid"], default=None,
-                        help="Force search mode (FTS-only vs vector+RRF).")
+                        help="Force search mode (FTS-only vs vector+RRF; hybrid may use the "
+                              "fts_fast_path shortcut).")
     parser.add_argument(
         "--parallel", action=argparse.BooleanOptionalAction, default=None,
         help="Override threaded ingest for this run (on/off). Engages the "
@@ -9848,7 +10098,7 @@ def _build_parser() -> argparse.ArgumentParser:
                         help="Override the log verbosity for this run "
                              "(default: info).")
     parser.add_argument("--keep-low", action="store_true",
-                        help="With --action research: retain low-confidence hits "
+                        help="With --action research/solve: retain low-confidence hits "
                              "in the grounding context (skip filter_low) — for "
                              "exhaustive/deep hunts that want the full evidence tail.")
     parser.add_argument("--claim-file", default=None,
@@ -9861,10 +10111,10 @@ def _build_parser() -> argparse.ArgumentParser:
                              "an aggregate citation-accuracy percentage. Mutually "
                              "exclusive with --claim/--claim-file.")
     parser.add_argument("--artifact", default=None,
-                        help="With --action audit: path to a synthesis artifact (.md). "
+                        help="With --action audit/lint: path to a synthesis artifact (.md). "
                              "Parses every [V#N] tag, verifies each claim verbatim "
                              "against the vault, checks that N maps to a Source Link, "
-                             "and that the cited source has chunks in the vault.")
+                             "and that the cited source itself contains the quoted claim.")
     return parser
 
 
@@ -9887,8 +10137,9 @@ async def main(argv: list[str] | None = None) -> None:
     cleanly with a short message and code 2 instead of dumping a raw traceback
     (only KeyboardInterrupt and deliberate SystemExit pass through).
     """
+    effective_argv = list(argv) if argv is not None else list(sys.argv[1:])
     try:
-        await _main_impl(argv)
+        await _main_impl(effective_argv)
     except KeyboardInterrupt:
         print("\n  ⚠️  interrupted", file=sys.stderr)
         sys.exit(130)
@@ -9903,10 +10154,21 @@ async def main(argv: list[str] | None = None) -> None:
             sys.stdout.close()
         sys.exit(0)
     except Exception as e:
-        logger.exception("Unhandled error during %s", " ".join(argv or []))
-        print(f"  ⚠️  unexpected error: {e}", file=sys.stderr)
-        print("  (run with --action check to inspect vault integrity; see "
-              "hoardcore_data/*/vault.db for details)", file=sys.stderr)
+        logger.exception("Unhandled error during %s", " ".join(effective_argv))
+        if "--json" in effective_argv:
+            # The --json contract covers error paths too: stdout must carry
+            # exactly one JSON document even for an unhandled vault/model error.
+            try:
+                norm = _normalize_argv(effective_argv)
+                action_name = next((t for t in norm if t in _ACTIONS), None)
+            except Exception:
+                action_name = None
+            print(json.dumps({"action": action_name, "error": str(e),
+                              "exit": 2}, ensure_ascii=False))
+        else:
+            print(f"  ⚠️  unexpected error: {e}", file=sys.stderr)
+            print("  (run with --action check to inspect vault integrity; see "
+                  "hoardcore_data/*/vault.db for details)", file=sys.stderr)
         sys.exit(2)
     finally:
         # Guaranteed release on EVERY exit path: destroy reused FlareSolverr
@@ -9917,6 +10179,8 @@ async def main(argv: list[str] | None = None) -> None:
 
 async def _action_research(args: argparse.Namespace,
                            scraper: HoardCore) -> None:
+    """Run one DISCOVER→INGEST→RECALL→EMIT research pass and write grounding."""
+
     if not args.query:
         print("  ⚠️  --query required for --action research", file=sys.stderr)
         raise _CliExit(2)
@@ -9947,6 +10211,8 @@ async def _action_research(args: argparse.Namespace,
 
 async def _action_solve(args: argparse.Namespace,
                         scraper: HoardCore) -> None:
+    """Run the SIEGE Protocol across decomposed fronts and emit an Attack Dossier."""
+
     if not args.query:
         print("  ⚠️  --query required for --action solve", file=sys.stderr)
         raise _CliExit(2)
@@ -9968,6 +10234,8 @@ async def _action_solve(args: argparse.Namespace,
 
 def _action_verify(args: argparse.Namespace,
                  scraper: HoardCore) -> None:
+    """Machine-check one claim or a claim list against the vault(s)."""
+
     claim = args.claim
     if args.claim_list and (args.claim or args.claim_file):
         _cli_fail(args, "--claim-list cannot be combined with "
@@ -10008,7 +10276,7 @@ def _action_verify(args: argparse.Namespace,
                 "tally": tally,
                 "claims": claims_out,
             }, ensure_ascii=False))
-            raise _CliExit(2 if tally["unverified"] else (1 if tally["partial"] else 0))
+            raise _CliExit(_tally_exit(tally))
         print(f"=== Batch verify: {len(claims)} claim(s) ===")
         for i, c in enumerate(claims, 1):
             result = scraper.verify_claim(c)
@@ -10019,7 +10287,7 @@ def _action_verify(args: argparse.Namespace,
         print(f"=== citation accuracy: {tally['verified']}/{total} = {pct:.1f}% "
               f"(verified {tally['verified']}, partial {tally['partial']}, "
               f"unverified {tally['unverified']}) ===")
-        raise _CliExit(2 if tally["unverified"] else (1 if tally["partial"] else 0))
+        raise _CliExit(_tally_exit(tally))
     if args.claim_file:
         try:
             with open(args.claim_file, encoding="utf-8") as cf:
@@ -10040,7 +10308,7 @@ def _action_verify(args: argparse.Namespace,
             "verdict": result,
             "hint": hint,
         }, ensure_ascii=False))
-        raise _CliExit(0 if result == "verified" else (1 if result == "partial" else 2))
+        raise _CliExit(_verdict_exit(result))
     print(f"VERIFY: {result.upper()}")
     print(f"claim: {claim}")
     # On denial, coach (--hint): show the nearest vault phrase so the agent
@@ -10051,10 +10319,12 @@ def _action_verify(args: argparse.Namespace,
         if hint:
             print(hint)
     # exit codes: 0=verified, 1=partial, 2=unverified (CI-wireable)
-    raise _CliExit(0 if result == "verified" else (1 if result == "partial" else 2))
+    raise _CliExit(_verdict_exit(result))
 
 def _action_lint(args: argparse.Namespace,
                  scraper: HoardCore) -> None:
+    """Run static pre-audit authoring checks on an artifact."""
+
     _lint_err_payload = {"path": args.artifact, "findings": [],
                          "counts": {"error": 1, "warning": 0},
                          "strict": bool(getattr(args, "strict", False))}
@@ -10068,19 +10338,19 @@ def _action_lint(args: argparse.Namespace,
     if args.json:
         print(json.dumps(report, ensure_ascii=False))
         c = report["counts"]
-        raise _CliExit(2 if c.get("error") else
-                 (1 if report["strict"] and c.get("warning") else 0))
+        raise _CliExit(_lint_exit(c, report["strict"]))
     print(f"=== Lint: {report['path']} ===")
     for f in report["findings"]:
         print(f"  [{f['severity']:^7}] line {f['line']}: {f['type']} — {f['message']}")
     c = report["counts"]
     print(f"=== {c.get('error', 0)} error(s), {c.get('warning', 0)} warning(s) "
           f"(strict={'on' if report['strict'] else 'off'}) ===")
-    raise _CliExit(2 if c.get("error") else
-             (1 if report["strict"] and c.get("warning") else 0))
+    raise _CliExit(_lint_exit(c, report["strict"]))
 
 def _action_prune(args: argparse.Namespace,
                  scraper: HoardCore) -> None:
+    """Detect and optionally delete transport-error ghost sources."""
+
     apply_changes = bool(getattr(args, "apply", False))
     prune_targets_input: list[str] = [
         u for u in re.split(r"[,\s]+", args.urls or "") if u
@@ -10123,6 +10393,8 @@ def _action_prune(args: argparse.Namespace,
 
 def _action_audit(args: argparse.Namespace,
                  scraper: HoardCore) -> None:
+    """Audit every [V#N] claim in an artifact across verbatim/mapped/ingested/in-source."""
+
     _audit_err_payload: dict[str, Any] = {
         "path": args.artifact, "claims": [],
         "counts": {"verified": 0, "partial": 0, "unverified": 0},
@@ -10145,7 +10417,7 @@ def _action_audit(args: argparse.Namespace,
         print(json.dumps(audit, ensure_ascii=False))
         bad_map = bool(audit["unmapped"] or audit["not_ingested"] or audit["not_in_source"])
         c = audit["counts"]
-        raise _CliExit(2 if (c["unverified"] or bad_map) else (1 if c["partial"] else 0))
+        raise _CliExit(_audit_exit(c, bad_map))
     print(f"=== Audit: {audit['path']} ===")
     print(f"Claim chain: {audit['total']} [V] tag(s) analyzed")
     for i, c in enumerate(audit["claims"], 1):
@@ -10183,10 +10455,12 @@ def _action_audit(args: argparse.Namespace,
                   f"analysis line — move the tag to the verbatim quote "
                   f"in the body, or demote the line to [E]")
     bad_map = bool(audit["unmapped"] or audit["not_ingested"] or audit["not_in_source"])
-    raise _CliExit(2 if (c["unverified"] or bad_map) else (1 if c["partial"] else 0))
+    raise _CliExit(_audit_exit(c, bad_map))
 
 async def _action_local(args: argparse.Namespace,
                  scraper: HoardCore) -> None:
+    """Ingest local files from storage.local_dir without network access."""
+
     local_dir = scraper.config.get('storage.local_dir', 'local_inputs')
     relpath = args.local_path or "."
     if args.list_only:
@@ -10221,6 +10495,8 @@ async def _action_local(args: argparse.Namespace,
 
 def _action_check(args: argparse.Namespace,
                  scraper: HoardCore) -> None:
+    """Verify vault integrity (counts, hashes, vector dims), optionally migrating page size."""
+
     migrate_result: str | None = None
     if args.migrate:
         migrate_result = scraper.vault.migrate_page_size()
@@ -10229,7 +10505,7 @@ def _action_check(args: argparse.Namespace,
         print(json.dumps({"action": "check", "ok": ok,
                           "migrate": migrate_result}, ensure_ascii=False))
     elif args.migrate:
-        _msg = {"migrated": "migrated to 16 KB",
+        _msg = {"migrated": f"migrated to {scraper.vault.page_size} bytes",
                 "already": "already at target",
                 "failed": "FAILED (see log)"}.get(
                     str(migrate_result), "FAILED (see log)")
@@ -10238,6 +10514,8 @@ def _action_check(args: argparse.Namespace,
 
 def _action_stats(args: argparse.Namespace,
                  scraper: HoardCore) -> None:
+    """Print vault summary and confidence probe."""
+
     if args.json:
         out_stats: list[dict[str, Any]] = []
         for vault in scraper.vaults:
@@ -10275,6 +10553,8 @@ def _action_stats(args: argparse.Namespace,
 
 def _action_export(args: argparse.Namespace,
                  scraper: HoardCore) -> None:
+    """Stream every chunk of the named vaults as JSONL."""
+
     # Vault portability: stream every chunk of each selected vault as
     # JSONL ({"text", "metadata"}). --out writes a file; otherwise the
     # JSONL goes to stdout (multiple vaults are concatenated in order).
@@ -10293,6 +10573,8 @@ async def _action_fetch(args: argparse.Namespace, scraper: HoardCore,
                         url: str, urls: list[str] | None,
                         mode: str | None, max_results: int,
                         force_refresh: bool) -> None:
+    """Run the scrape/crawl/ingest/discover family and gate on the ingest ledger."""
+
     try:
         try:
             result = await scraper.fetch(
@@ -10412,6 +10694,8 @@ async def _action_fetch(args: argparse.Namespace, scraper: HoardCore,
 
 
 async def _main_impl(argv: list[str] | None = None) -> None:
+    """Normalize argv, resolve global flags/errors, and dispatch to the selected action."""
+
     argv = _normalize_argv(list(argv) if argv is not None else list(sys.argv[1:]))
     if not argv:
         print(_QUICKSTART)
@@ -10419,7 +10703,7 @@ async def _main_impl(argv: list[str] | None = None) -> None:
     _help_idx = next(
         (i for i, tok in enumerate(argv)
          if tok in ("-h", "--help")
-         and (i == 0 or argv[i - 1] not in _HELP_VALUED)), None)
+         and (i == 0 or argv[i - 1] not in _parser_valued_flags())), None)
     if _help_idx is not None:
         _help_action = None
         if "--action" in argv:
@@ -10529,6 +10813,12 @@ async def _main_impl(argv: list[str] | None = None) -> None:
     # name is the primary (write) vault and the rest are read-only companions.
     vault_names = ([n for n in re.split(r"[,\s]+", vault_name) if n]
                    if vault_name else None)
+    for _vn in (vault_names or []):
+        if not re.sub(r'[^A-Za-z0-9._-]+', '-', _vn).strip('.-'):
+            _usage_error(f"invalid vault name: {_vn!r}",
+                         "hoardcore --help",
+                         json_mode=bool(getattr(args, "json", False)),
+                         action_name=action)
     # Read-only actions must not mutate vaults/artifacts merely by opening
     # them: no backfills on the primary vault, no day-folder reorganization.
     _READ_ONLY_ACTIONS = {"search", "verify", "audit", "lint", "stats",
@@ -10558,9 +10848,8 @@ async def _main_impl(argv: list[str] | None = None) -> None:
                  and args.log_level.lower() in ("warning", "error"))
              or not getattr(sys.stdout, "isatty", lambda: False)())
     # Day-folder reorganization moves files: a write-side housekeeping step
-    # that must never run underneath a read (linting/auditing a flat
-    # artifact by its given path used to move it first, then report it
-    # "not found").
+    # that must never run underneath a read, so linting/auditing an artifact
+    # always inspects the exact path it was handed.
     organized = ([] if action in _READ_ONLY_ACTIONS
                  else scraper.organize_artifacts_by_day())
     if not quiet:

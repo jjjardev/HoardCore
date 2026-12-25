@@ -1073,13 +1073,13 @@ def test_simhash_bucket_patterns_cover_hamming_window():
     at most k of the low-16 bucket bits."""
     import random
 
-    random.seed(11)
+    rng = random.Random(11)
     pats = set(hc._simhash_bucket_patterns(3))
     for _ in range(200):
-        a = random.getrandbits(63)
+        a = rng.getrandbits(63)
         b = a
-        for _ in range(random.randint(1, 3)):
-            b ^= 1 << random.randrange(63)
+        for _ in range(rng.randint(1, 3)):
+            b ^= 1 << rng.randrange(63)
         assert hc.hamming64(a, b) <= 3
         diff = (a ^ b) & hc._SIMHASH_BUCKET_MASK
         assert diff in pats
@@ -1117,10 +1117,10 @@ def test_simhash_top_bit_cleared_so_ingest_never_overflows(vault):
     signed-64-bit range, and ingest must never raise."""
     import random
     import string
-    random.seed(7)
+    rng = random.Random(7)
     overflow_tokens = None
     for _ in range(500):  # guaranteed to terminate; ~50% hit per draw
-        tokens = ["".join(random.choice(string.ascii_lowercase)
+        tokens = ["".join(rng.choice(string.ascii_lowercase)
                           for _ in range(12)) for _ in range(40)]
         # Replicate the pre-fix 64-bit vote for bit 63: positive vote would
         # have set the top bit and overflowed SQLite's signed INTEGER.

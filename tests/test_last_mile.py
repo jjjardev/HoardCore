@@ -9,7 +9,9 @@
 import asyncio
 
 import hoardcore as hc
-from tests.conftest import FakeResp, TempConfig
+from tests.conftest import RecordingSolverSession as _RecordingSolverSession
+from tests.conftest import TempConfig, make_solver_fetcher
+from tests.conftest import session_returning_bodies as _sitemap_session
 
 # --------------------------------------------------------------------------
 # 1. Sitemap URL canonicalization
@@ -50,7 +52,8 @@ def test_normalize_url_leaves_non_absolute_input_alone():
     assert N("/relative/path") == "/relative/path"
 
 
-def test_sitemap_canonicalizes_before_dedupe_and_budget(tmp_path, monkeypatch):
+def test_sitemap_canonicalizes_before_dedupe_and_budget(tmp_path, monkeypatch,
+                                                      allow_all_url_targets):
     """The malformed spelling must collapse onto the canonical URL *before*
     dedupe, so a page listed both ways costs one fetch, not two — and only the
     canonical URL is stored."""
@@ -126,80 +129,13 @@ def test_cross_vault_chrome_check_is_batched_per_vault(tmp_path):
 # 3. FlareSolverr session reuse + multi-endpoint failover
 # --------------------------------------------------------------------------
 
-class _FakeSolverResp:
-    def __init__(self, payload, status=200):
-        self._payload = payload
-        self.status = status
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *exc):
-        return False
-
-    async def json(self):
-        return self._payload
-
-
-class _RecordingSolverSession:
-    """Captures every command posted to the solver, per endpoint."""
-
-    def __init__(self, endpoints, handler):
-        self.endpoints = endpoints
-        self.handler = handler
-        self.commands: list[tuple[str, dict]] = []
-
-    def __call__(self, *a, **k):
-        outer = self
-
-        class _S:
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *exc):
-                return False
-
-            def post(self, url, json=None, timeout=None):  # noqa: A002 - aiohttp kwarg name
-                outer.commands.append((url, dict(json or {})))
-                return _FakeSolverResp(outer.handler(url, json or {}))
-
-        return _S()
-
-
-def _sitemap_session(bodies):
-    class _S:
-        def __init__(self, *a, **k):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *exc):
-            return False
-
-        def get(self, url, timeout=None, **kwargs):
-            body = bodies.get(url)
-            return FakeResp(200, body) if body is not None else FakeResp(404, "")
-    return _S
-
-
 def _sitemap_planner(tmp_path, bodies):
     cfg = TempConfig(str(tmp_path), overrides={"crawler.respect_robots": False})
-    planner = hc.CrawlerPlanner(cfg)
-    hc.NetworkFetcher.validate_url_target = staticmethod(lambda _u: True)
-    return planner
+    return hc.CrawlerPlanner(cfg)
 
 
 def _solver_fetcher(tmp_path, **overrides):
-    base = {
-        "general.timeout_seconds": 10,
-        "solver.enabled": True,
-        "solver.url": "http://localhost:8191/v1",
-        "solver.solver_timeout": 5,
-        "network.ssrf_protection": False,
-    }
-    base.update(overrides)
-    return hc.NetworkFetcher(TempConfig(str(tmp_path), overrides=base))
+    return make_solver_fetcher(tmp_path, overrides)
 
 
 def test_session_is_created_once_and_reused_for_every_solve(tmp_path, monkeypatch):
@@ -213,7 +149,7 @@ def test_session_is_created_once_and_reused_for_every_solve(tmp_path, monkeypatc
             "headers": {"Content-Type": "text/html"},
             "response": "<html>body</html>"}}
 
-    fake = _RecordingSolverSession(None, handler)
+    fake = _RecordingSolverSession(handler)
     monkeypatch.setattr(hc.aiohttp, "ClientSession", fake)
 
     f = _solver_fetcher(tmp_path)
@@ -238,7 +174,7 @@ def test_session_reuse_can_be_disabled(tmp_path, monkeypatch):
             "status": 200, "url": payload["url"],
             "headers": {"Content-Type": "text/html"}, "response": "x"}}
 
-    fake = _RecordingSolverSession(None, handler)
+    fake = _RecordingSolverSession(handler)
     monkeypatch.setattr(hc.aiohttp, "ClientSession", fake)
     f = _solver_fetcher(tmp_path, **{"solver.session_reuse": False})
     asyncio.run(f._fetch_flaresolverr("https://e.test/p"))
@@ -263,7 +199,7 @@ def test_rejected_session_falls_back_to_stateless_once(tmp_path, monkeypatch):
             "status": 200, "url": payload["url"],
             "headers": {"Content-Type": "text/html"}, "response": "recovered"}}
 
-    fake = _RecordingSolverSession(None, handler)
+    fake = _RecordingSolverSession(handler)
     monkeypatch.setattr(hc.aiohttp, "ClientSession", fake)
     f = _solver_fetcher(tmp_path)
     text, _b, _c, status = asyncio.run(f._fetch_flaresolverr("https://e.test/p"))
@@ -285,7 +221,7 @@ def test_close_destroys_the_session(tmp_path, monkeypatch):
             "status": 200, "url": payload["url"],
             "headers": {"Content-Type": "text/html"}, "response": "x"}}
 
-    fake = _RecordingSolverSession(None, handler)
+    fake = _RecordingSolverSession(handler)
     monkeypatch.setattr(hc.aiohttp, "ClientSession", fake)
     f = _solver_fetcher(tmp_path)
     asyncio.run(f._fetch_flaresolverr("https://e.test/p"))
@@ -313,7 +249,7 @@ def test_secondary_endpoint_takes_over_when_primary_is_dead(tmp_path, monkeypatc
             "status": 200, "url": payload["url"],
             "headers": {"Content-Type": "text/html"}, "response": "from second"}}
 
-    fake = _RecordingSolverSession(None, handler)
+    fake = _RecordingSolverSession(handler)
     monkeypatch.setattr(hc.aiohttp, "ClientSession", fake)
     f = _solver_fetcher(tmp_path, **{"solver.urls": good})
     text, _b, _c, status = asyncio.run(f._fetch_flaresolverr("https://e.test/p"))

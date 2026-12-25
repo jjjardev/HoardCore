@@ -9,38 +9,17 @@
 import asyncio
 
 import hoardcore as hc
-from tests.conftest import FakeResp, TempConfig
+from tests.conftest import TempConfig
+from tests.conftest import session_returning_bodies as _session_returning
 
 # --------------------------------------------------------------------------
 # 1. Sitemap index recursion
 # --------------------------------------------------------------------------
 
-def _session_returning(bodies: dict[str, str]):
-    """A ClientSession stand-in that serves `bodies` per URL."""
-    class _Session:
-        def __init__(self, *a, **k):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *exc):
-            return False
-
-        def get(self, url, timeout=None, **kwargs):
-            body = bodies.get(url)
-            if body is None:
-                return FakeResp(404, "")
-            return FakeResp(200, body)
-    return _Session
-
-
 def _planner(tmp_path, bodies, **overrides):
     cfg = TempConfig(str(tmp_path), overrides=overrides)
     planner = hc.CrawlerPlanner(cfg)
     planner._user_agent = "hctest"
-    # Neutralize the SSRF gate: these tests never touch the network.
-    hc.NetworkFetcher.validate_url_target = staticmethod(lambda _u: True)
     return planner
 
 
@@ -58,7 +37,8 @@ def test_is_sitemap_index_detects_index_and_urlset():
     ) is True
 
 
-def test_parse_sitemap_recurses_into_index(tmp_path, monkeypatch):
+def test_parse_sitemap_recurses_into_index(tmp_path, monkeypatch,
+                                          allow_all_url_targets):
     """The ASTI trap: sitemap.xml is an INDEX of 2 children, whose <loc> entries
     are real pages. Non-recursive parsing returns the children as if they were
     pages; recursion must return only the leaf page URLs."""
@@ -82,7 +62,8 @@ def test_parse_sitemap_recurses_into_index(tmp_path, monkeypatch):
     assert "https://e.test/sitemap.xml" not in urls
 
 
-def test_parse_sitemap_respects_depth_limit(tmp_path, monkeypatch):
+def test_parse_sitemap_respects_depth_limit(tmp_path, monkeypatch,
+                                           allow_all_url_targets):
     """depth=0 is the legacy non-recursive behaviour: only the index itself is
     read and no children are followed."""
     bodies = {
@@ -97,7 +78,8 @@ def test_parse_sitemap_respects_depth_limit(tmp_path, monkeypatch):
     assert asyncio.run(planner.parse_sitemap("https://e.test/sitemap.xml")) == []
 
 
-def test_parse_sitemap_survives_index_cycle(tmp_path, monkeypatch):
+def test_parse_sitemap_survives_index_cycle(tmp_path, monkeypatch,
+                                           allow_all_url_targets):
     """A self-referential index must terminate, not spin."""
     bodies = {
         "https://e.test/sitemap.xml":
@@ -112,7 +94,8 @@ def test_parse_sitemap_survives_index_cycle(tmp_path, monkeypatch):
     assert asyncio.run(planner.parse_sitemap("https://e.test/sitemap.xml")) == ["https://e.test/p1"]
 
 
-def test_parse_sitemap_caps_page_budget_after_expansion(tmp_path, monkeypatch):
+def test_parse_sitemap_caps_page_budget_after_expansion(tmp_path, monkeypatch,
+                                                       allow_all_url_targets):
     """sitemap_limit is a CRAWL BUDGET: it caps the leaf pages, not the index fan-out."""
     many = "".join(f"<url><loc>https://e.test/p{i}</loc></url>" for i in range(50))
     bodies = {
@@ -394,7 +377,8 @@ def test_is_binary_url_classifies_by_path_extension():
     assert B("not a url at all") is False
 
 
-def test_sitemap_drops_binary_urls_before_fetching(tmp_path, monkeypatch):
+def test_sitemap_drops_binary_urls_before_fetching(tmp_path, monkeypatch,
+                                                  allow_all_url_targets):
     """Attachments listed in a WordPress sitemap must not cost a fetch — against
     a Cloudflare site each one is a serialized FlareSolverr solve (~50 s)."""
     bodies = {
